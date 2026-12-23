@@ -1,0 +1,12 @@
+//! Shared XML data structures used by events, attributes, and the arena DOM.
+
+/// A decoded XML attribute name/value pair.
+pub struct XmlAttribute {
+	pub name: String
+	pub value: String
+}
+
+/// Convenience constructor for an `XmlAttribute`.
+pub fun Attr(name: String, value: String) -> XmlAttribute {
+	XmlAttribute{ name: name; value: value }
+}

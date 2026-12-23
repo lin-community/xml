@@ -1,0 +1,23 @@
+//! Pure-Lin, zero-dependency XML 1.0 toolkit:
+//! - `XmlReader`: pull-based event stream with zero whole-tree memory retention
+//! - `XmlDoc`: flat-arena DOM with `I32` node/attribute indices
+//! - `XmlWriter`: strict-escaping writer with depth/attribute budgets
+//!
+//! Security iron rule: DTD handling and `<!ENTITY>` expansion are disabled by default.
+//! Any `<!DOCTYPE`, `<!ENTITY`, or non-predefined named entity reference returns
+//! `.UnsupportedEntity`; no external DTD or file/network resource is ever consulted.
+
+/// Parses a complete XML document into a flat-arena DOM using default limits.
+pub fun Parse(input: String) -> XmlDoc ! XmlError {
+	XmlDoc.ParseWith(input, XmlLimits.Default())
+}
+
+/// Parses a complete XML document into a flat-arena DOM using explicit limits.
+pub fun ParseWith(input: String, limits: XmlLimits) -> XmlDoc ! XmlError {
+	XmlDoc.ParseWith(input, limits)
+}
+
+/// Serializes a parsed or manually constructed DOM using default-style limits stored on the doc.
+pub fun ToXml(doc: XmlDoc) -> String ! XmlError {
+	doc.ToXml()
+}

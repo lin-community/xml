@@ -1,0 +1,380 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchBuildXml(variant: I64, rows: I64) -> String {
+	let sb = StringBuilder.WithCapacity(rows * 110 + 160)
+	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog variant=\"")
+	sb.AppendI64(variant)
+	sb.Append("\">")
+	var i: I64 = 0
+	for i < rows {
+		sb.Append("<row id=\"")
+		sb.AppendI64(i)
+		sb.Append("\" name=\"Item &amp; ")
+		sb.AppendI64(i + variant * 1000)
+		sb.Append("\" active=\"true\"><value>")
+		sb.AppendI64((i * 7919 + variant * 31 + 13) % 1000000)
+		sb.Append(" &lt;ok&gt;</value><note>line ")
+		sb.AppendI64(i)
+		if variant == 1 {
+			sb.Append(" 你好世界")
+		} else if variant == 2 {
+			sb.Append(" café")
+		} else if variant == 3 {
+			sb.Append(" <![CDATA[raw]]>")
+		}
+		sb.Append("</note></row>")
+		i += 1
+	}
+	sb.Append("</catalog>")
+	sb.Build()
+}
+
+fun BenchBuildTextHeavyXml(variant: I64) -> String {
+	let sb = StringBuilder.WithCapacity(67000)
+	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><doc id=\"")
+	sb.AppendI64(variant)
+	sb.Append("\"><title>Text heavy 64KB XML</title><p>")
+	var chunk = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghijklmnopqrstuvwxyz.\n"
+	if variant == 1 {
+		chunk = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi\n"
+	} else if variant == 2 {
+		chunk = "The quick brown fox jumps over the lazy dog 9876543210 ABCDEFGHIJKLMNOPQRSTUVWXYZ.\n"
+	} else if variant == 3 {
+		chunk = "plain ascii text payload closer to large document content without markup nodes 12345.\n"
+	}
+	var i: I64 = 0
+	for i < 760 {
+		sb.Append(chunk)
+		i += 1
+	}
+	sb.Append("</p></doc>")
+	sb.Build()
+}
+
+fun BenchBuildBalancedXml(variant: I64) -> String {
+	let sb = StringBuilder.WithCapacity(67000)
+	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog version=\"")
+	sb.AppendI64(variant)
+	sb.Append("\">")
+	let desc = "This product description provides detailed specifications and usage guidance for inventory catalog records. It contains plain prose representative of real XML document payloads with moderate element depth and text volume. "
+	var i: I64 = 0
+	for i < 112 {
+		sb.Append("<item id=\"")
+		sb.AppendI64(i)
+		sb.Append("\" category=\"cat")
+		sb.AppendI64(variant)
+		sb.Append("\"><name>Product ")
+		sb.AppendI64(i)
+		sb.Append(" &amp; Co</name><price>")
+		sb.AppendI64((i * 137 + variant) % 900 + 100)
+		sb.Append(".")
+		sb.AppendI64(i % 100)
+		sb.Append("0</price><description>")
+		sb.Append(desc)
+		sb.Append(desc)
+		sb.Append("</description></item>")
+		i += 1
+	}
+	sb.Append("</catalog>")
+	sb.Build()
+}
+
+fun BenchBuildSmallXml(variant: I64) -> String {
+	let sb = StringBuilder.WithCapacity(320)
+	sb.Append("<?xml version=\"1.0\"?><item id=\"")
+	sb.AppendI64(variant)
+	sb.Append("\" name=\"widget &amp; ")
+	sb.AppendI64(variant + 10)
+	sb.Append("\"><value>")
+	sb.AppendI64(1234 + variant)
+	sb.Append(" &lt;ok&gt;</value><child a=\"1\" b=\"2\">hello 你好</child></item>")
+	sb.Build()
+}
+
+fun BenchEscapeSamples() -> List[String] {
+	let out: List[String] = []
+	var variant: I64 = 0
+	for variant < 4 {
+		let sb = StringBuilder.WithCapacity(1100)
+		var i: I64 = 0
+		for i < 64 {
+			sb.Append("row ")
+			sb.AppendI64(i + variant * 64)
+			if variant == 0 {
+				sb.Append(": a & b < c > d\n")
+			} else if variant == 1 {
+				sb.Append(": \"quoted\" 'single' & <tag>\n")
+			} else if variant == 2 {
+				sb.Append(": 中文 café 😀 &amp;\n")
+			} else {
+				sb.Append(": plain ascii payload value 1234567890\n")
+			}
+			i += 1
+		}
+		out.Push(sb.Build())
+		variant += 1
+	}
+	out
+}
+
+@Bench
+fun BenchParse64KBXml(b: ^testing.Bench) {
+	let samples: List[String] = [BenchBuildBalancedXml(0), BenchBuildBalancedXml(1), BenchBuildBalancedXml(2), BenchBuildBalancedXml(3)]
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match Parse(samples[pos]) {
+			.Ok(doc) => {
+				let nodes = doc.NodeCount()
+				let attrLen = doc.GetAttributeOr(doc.root, "version", "").Len()
+				let rootName = match doc.NodeAt(doc.root) {
+					.Some(n) => n.name
+					.None => ""
+				}
+				sink.Set(0, sink[0] + nodes + attrLen + rootName.Len())
+				b.Keep(nodes)
+			}
+			.Err(e) => panic ("bench Parse64KBXml: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench Parse64KBXml sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchParseDense64KBXml(b: ^testing.Bench) {
+	let samples: List[String] = [BenchBuildXml(0, 724), BenchBuildXml(1, 720), BenchBuildXml(2, 724), BenchBuildXml(3, 724)]
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match Parse(samples[pos]) {
+			.Ok(doc) => {
+				let nodes = doc.NodeCount()
+				let attrLen = doc.GetAttributeOr(doc.root, "variant", "").Len()
+				let rootName = match doc.NodeAt(doc.root) {
+					.Some(n) => n.name
+					.None => ""
+				}
+				sink.Set(0, sink[0] + nodes + attrLen + rootName.Len())
+				b.Keep(nodes)
+			}
+			.Err(e) => panic ("bench Parse64KBXml: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench Parse64KBXml sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchReader64KBXml(b: ^testing.Bench) {
+	let samples: List[String] = [BenchBuildXml(0, 724), BenchBuildXml(1, 720), BenchBuildXml(2, 724), BenchBuildXml(3, 724)]
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		let src = samples[pos]
+		var r = XmlReader.New(src)
+		var events: I64 = 0
+		var textLen: I64 = 0
+		var nameLen: I64 = 0
+		var done = false
+		for !done {
+			match r.Next() {
+				.Ok(ev) => {
+					events += 1
+					match ev {
+						.StartElement{ name: n; attributes: attrs } => {
+							nameLen += n.Len() + attrs.Len()
+						}
+						.EndElement(n) => {
+							nameLen += n.Len()
+						}
+						.Text(t) => {
+							textLen += t.Len()
+						}
+						.Cdata(t) => {
+							textLen += t.Len()
+						}
+						.Comment(t) => {
+							textLen += t.Len()
+						}
+						.ProcessingInstruction{ target: tg; data: d } => {
+							nameLen += tg.Len()
+							textLen += d.Len()
+						}
+						.XmlDecl{ version: v; encoding: en; standalone: st } => {
+							nameLen += v.Len() + en.Len() + st.Len()
+						}
+						.Eof => {
+							done = true
+						}
+					}
+				}
+				.Err(e) => panic ("bench Reader64KBXml: " + e.ToString())
+			}
+		}
+		sink.Set(0, sink[0] + events + textLen + nameLen)
+		b.Keep(events)
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench Reader64KBXml sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchWrite64KBXml(b: ^testing.Bench) {
+	let samples: List[String] = [BenchBuildXml(0, 724), BenchBuildXml(1, 720), BenchBuildXml(2, 724), BenchBuildXml(3, 724)]
+	let docs: List[XmlDoc] = []
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		match Parse(samples[k]) {
+			.Ok(d) => docs.Push(d)
+			.Err(e) => panic ("bench Write64KBXml parse: " + e.ToString())
+		}
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match docs[pos].ToXml() {
+			.Ok(out) => {
+				sink.Set(0, sink[0] + out.Len())
+				b.Keep(out.Len())
+			}
+			.Err(e) => panic ("bench Write64KBXml: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench Write64KBXml sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchParseTextHeavy64KBXml(b: ^testing.Bench) {
+	let samples: List[String] = [BenchBuildTextHeavyXml(0), BenchBuildTextHeavyXml(1), BenchBuildTextHeavyXml(2), BenchBuildTextHeavyXml(3)]
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match Parse(samples[pos]) {
+			.Ok(doc) => {
+				let nodes = doc.NodeCount()
+				let attrLen = doc.GetAttributeOr(doc.root, "id", "").Len()
+				sink.Set(0, sink[0] + nodes + attrLen)
+				b.Keep(nodes)
+			}
+			.Err(e) => panic ("bench ParseTextHeavy64KBXml: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ParseTextHeavy64KBXml sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchParseSmallXml(b: ^testing.Bench) {
+	let samples: List[String] = [BenchBuildSmallXml(0), BenchBuildSmallXml(1), BenchBuildSmallXml(2), BenchBuildSmallXml(3)]
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match Parse(samples[pos]) {
+			.Ok(doc) => {
+				let nodes = doc.NodeCount()
+				let txt = doc.TextContent(doc.root)
+				sink.Set(0, sink[0] + nodes + txt.Len())
+				b.Keep(nodes)
+			}
+			.Err(e) => panic ("bench ParseSmallXml: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ParseSmallXml sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchEscapeText1KB(b: ^testing.Bench) {
+	let samples = BenchEscapeSamples()
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < 4 {
+		total += samples[k].Len()
+		k += 1
+	}
+	b.SetBytes(total / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match EscapeText(samples[pos]) {
+			.Ok(out) => {
+				sink.Set(0, sink[0] + out.Len())
+				b.Keep(out.Len())
+			}
+			.Err(e) => panic ("bench EscapeText1KB: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench EscapeText1KB sink was not consumed"
+	}
+}

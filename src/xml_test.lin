@@ -1,0 +1,373 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun TestRejectMalformed(t: ^testing.Test, src: String, kind: XmlErrorKind, label: String) {
+	ExpectXmlErr(t, Parse(src), kind, label)
+}
+
+@Test
+fun TestGoldenCanonicalDocuments(t: ^testing.Test) {
+	let cases: List[String] = ["<root/>", "<root></root>", "<a><b/><c>hi</c></a>", "<p>x <b>y</b> z</p>", "<root a=\"1\" b=\"2\">text &amp; more</root>", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root>你好</root>", "<?pi data?><!--comment--><r><![CDATA[<raw&>]]></r>", "<r a=\"x &quot;y&quot; &amp; &lt; z &#10; tab&#9;\"/>", "<r>a\r\nb\rc</r>", "<r xmlns:x=\"urn:test\" x:id=\"7\"/>"]
+	let expected: List[String] = ["<root/>", "<root/>", "<a><b/><c>hi</c></a>", "<p>x <b>y</b> z</p>", "<root a=\"1\" b=\"2\">text &amp; more</root>", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root>你好</root>", "<?pi data?><!--comment--><r><![CDATA[<raw&>]]></r>", "<r a=\"x &quot;y&quot; &amp; &lt; z &#10; tab&#9;\"/>", "<r>a\nb\nc</r>", "<r xmlns:x=\"urn:test\" x:id=\"7\"/>"]
+	var i: I64 = 0
+	for i < cases.Len() {
+		let doc = MustParseXml(t, cases[i])
+		let out = ExpectXmlOk(t, doc.ToXml(), "ToXml case " + i.ToString())
+		t.Equal(out, expected[i], "golden case " + i.ToString())
+		let doc2 = MustParseXml(t, out)
+		t.Equal(DocSignature(doc2), DocSignature(doc), "golden roundtrip case " + i.ToString())
+		i += 1
+	}
+}
+
+@Test
+fun TestReaderEventSequenceAndPullState(t: ^testing.Test) {
+	let src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><!--c--><?pi d?><root a=\"1\">hi &amp; <![CDATA[x]]><child/>bye</root>"
+	let events = ExpectXmlOk(t, ReadEvents(src), "ReadEvents")
+	let sig = EventsSignature(events)
+	let expected = "D(1.0|UTF-8|yes)M(c)P(pi|d)S(root;a=1)T(hi & )C(x)S(child)E(child)T(bye)E(root)"
+	t.Equal(sig, expected)
+
+	var r = XmlReader.New(src)
+	let e0 = ExpectXmlOk(t, r.Next(), "next 0")
+	match e0 {
+		.XmlDecl{ version: v; encoding: en; standalone: st } => {
+			t.Equal(v, "1.0")
+			t.Equal(en, "UTF-8")
+			t.Equal(st, "yes")
+		}
+		_ => t.Fail("expected XmlDecl first")
+	}
+	let e1 = ExpectXmlOk(t, r.Next(), "next 1")
+	match e1 {
+		.Comment(c) => t.Equal(c, "c", "comment")
+		_ => t.Fail("expected Comment")
+	}
+	t.Equal(r.Depth(), 0, "depth before root")
+	let decl = r.Declaration()
+	t.Assert(decl.present, "declaration reported present")
+	// Drain to Eof.
+	var done = false
+	var guard: I64 = 0
+	for !done && guard < 64 {
+		let ev = ExpectXmlOk(t, r.Next(), "drain")
+		match ev {
+			.Eof => {
+				done = true
+			}
+			_ => {}
+		}
+		guard += 1
+	}
+	t.Assert(done, "reader reached Eof")
+	t.Equal(r.Depth(), 0, "depth after Eof")
+}
+
+@Test
+fun TestReaderAndStickyError(t: ^testing.Test) {
+	var r = XmlReader.New("<a><b></a>")
+	let e1 = ExpectXmlOk(t, r.Next(), "start a")
+	match e1 {
+		.StartElement{ name: n; attributes: _ } => t.Equal(n, "a")
+		_ => t.Fail("expected StartElement a")
+	}
+	let e2 = ExpectXmlOk(t, r.Next(), "start b")
+	match e2 {
+		.StartElement{ name: n; attributes: _ } => t.Equal(n, "b")
+		_ => t.Fail("expected StartElement b")
+	}
+	let err = t.AssertErr(r.Next())
+	t.Equal(err.kind, XmlErrorKind.MismatchedTag)
+	t.Assert(err.ToString().StartsWith("xml: "), "error ToString prefix")
+	// Sticky error on subsequent Next calls.
+	let err2 = t.AssertErr(r.Next())
+	t.Equal(err2.kind, XmlErrorKind.MismatchedTag)
+	t.Equal(err2.message, err.message)
+}
+
+@Test
+fun TestTextEntitiesUtf8AndLineEndings(t: ^testing.Test) {
+	let doc = MustParseXml(t, "<r>&lt;&gt;&amp;&apos;&quot;&#65;&#x42;&#x1F600; 中文 café</r>")
+	t.Equal(doc.TextContent(doc.root), "<>&'\"AB😀 中文 café")
+	let crlf = MustParseXml(t, "<r>a\r\nb\rc\n</r>")
+	t.Equal(crlf.TextContent(crlf.root), "a\nb\nc\n")
+	let attrStyle = MustParseXml(t, "<r a=\"x&#10;y&#9;z\"/>")
+	t.Equal(attrStyle.GetAttributeOr(attrStyle.root, "a", ""), "x\ny\tz")
+	let rawWs = MustParseXml(t, "<r a=\"x\ty\nz\r\nw\"/>")
+	t.Equal(rawWs.GetAttributeOr(rawWs.root, "a", ""), "x y z w")
+}
+
+@Test
+fun TestArenaDomQueriesAndSafeBounds(t: ^testing.Test) {
+	let src = "<?xml version=\"1.0\"?><catalog id=\"c1\"><item id=\"1\">one</item><item id=\"2\">two<b>!</b></item><note>tail</note></catalog>"
+	let doc = MustParseXml(t, src)
+	t.Equal(doc.root, 1 as I32, "root index")
+	t.Assert(doc.hasDecl, "hasDecl")
+	t.Equal(doc.version, "1.0")
+	t.Equal(doc.encoding, "UTF-8")
+	t.Equal(doc.standalone, "")
+	let rootNode = t.AssertSome(doc.NodeAt(doc.root))
+	match rootNode.kind {
+		.Element => {}
+		_ => t.Fail("root should be Element")
+	}
+	t.Equal(rootNode.name, "catalog")
+	t.Equal(doc.GetAttributeOr(doc.root, "id", ""), "c1")
+	t.Assert(doc.GetAttribute(doc.root, "missing") == .None, "missing attr None")
+	let attrs = doc.Attributes(doc.root)
+	t.Equal(attrs.Len(), 1)
+	t.Equal(attrs[0].name, "id")
+	let elems = doc.ChildElements(doc.root)
+	t.Equal(elems.Len(), 3)
+	let items = doc.FindChildren(doc.root, "item")
+	t.Equal(items.Len(), 2)
+	let second = t.AssertSome(doc.FindChild(doc.root, "item"))
+	t.Equal(doc.GetAttributeOr(second, "id", ""), "1")
+	let allItems = doc.FindChildren(doc.root, "item")
+	t.Equal(allItems[1], second + 2 as I32)
+	t.Equal(doc.TextContent(doc.root), "onetwo!tail")
+	t.Equal(doc.TextContent(second), "one")
+	let note = t.AssertSome(doc.FindChild(doc.root, "note"))
+	t.Equal(doc.TextContent(note), "tail")
+	// Safe out-of-range queries.
+	t.Assert(doc.NodeAt(-1) == .None, "negative node index")
+	t.Assert(doc.NodeAt(9999) == .None, "large node index")
+	t.Equal(doc.AttributeCount(-5), 0)
+	t.Equal(doc.Attributes(-1).Len(), 0)
+	t.Assert(doc.GetAttribute(9999, "x") == .None, "attr out of range")
+	t.Equal(doc.ChildNodes(9999).Len(), 0)
+	t.Equal(doc.ChildElements(-2).Len(), 0)
+	t.Assert(doc.FindChild(9999, "item") == .None, "find child out of range")
+	t.Equal(doc.TextContent(9999), "")
+}
+
+@Test
+fun TestWriterStrictEscapingAndRoundtrip(t: ^testing.Test) {
+	var w = XmlWriter.New()
+	t.AssertOk(w.WriteXmlDecl())
+	t.AssertOk(w.StartElement("root", [Attr("id", "a\"b<c&d>e'f\t\n\r")]))
+	t.AssertOk(w.WriteText("x < y & z > 0\r\n中文 'q' \"p\""))
+	t.AssertOk(w.EmptyElement("empty", []))
+	t.AssertOk(w.StartElementNoAttrs("child"))
+	t.AssertOk(w.WriteCdata("raw <&> ] ] >"))
+	t.AssertOk(w.WriteComment("ok comment"))
+	t.AssertOk(w.WriteProcessingInstruction("pi", "data"))
+	t.AssertOk(w.EndElementNamed("child"))
+	t.AssertOk(w.EndElement())
+	let xml = ExpectXmlOk(t, w.Finish(), "writer finish")
+	t.Assert(xml.StartsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root id=\""), "writer decl/root prefix")
+	let doc = MustParseXml(t, xml)
+	t.Equal(doc.GetAttributeOr(doc.root, "id", ""), "a\"b<c&d>e'f\t\n\r")
+	let child = t.AssertSome(doc.FindChild(doc.root, "child"))
+	t.Equal(child, 4 as I32)
+	t.Equal(doc.TextContent(doc.root), "x < y & z > 0\r\n中文 'q' \"p\"raw <&> ] ] >")
+	// Reparse and compare structural signatures after a second write.
+	let xml2 = ExpectXmlOk(t, doc.ToXml(), "doc toxml")
+	let doc2 = MustParseXml(t, xml2)
+	t.Equal(DocSignature(doc2), DocSignature(doc), "writer roundtrip signature")
+
+	// Escape helpers.
+	let escT = ExpectXmlOk(t, EscapeText("<&>\"'\r"), "EscapeText")
+	t.Equal(escT, "&lt;&amp;&gt;\"'&#13;")
+	let escA = ExpectXmlOk(t, EscapeAttributeValue("<&>\"'\t\n\r"), "EscapeAttributeValue")
+	t.Equal(escA, "&lt;&amp;&gt;&quot;&apos;&#9;&#10;&#13;")
+}
+
+@Test
+fun TestWriterRejectsInvalidInputsAndState(t: ^testing.Test) {
+	var w1 = XmlWriter.New()
+	ExpectXmlErr(t, w1.WriteDeclaration("1.1", "UTF-8", ""), .InvalidSyntax, "version 1.1")
+	ExpectXmlErr(t, w1.WriteDeclaration("1.0", "UTF-16", ""), .UnsupportedEncoding, "encoding UTF-16")
+	ExpectXmlErr(t, w1.WriteDeclaration("1.0", "UTF-8", "maybe"), .InvalidSyntax, "standalone maybe")
+	t.AssertOk(w1.WriteXmlDecl())
+	ExpectXmlErr(t, w1.WriteXmlDecl(), .InvalidSyntax, "second declaration")
+	ExpectXmlErr(t, w1.WriteText("outside"), .InvalidSyntax, "text outside root")
+	ExpectXmlErr(t, w1.WriteCdata("outside"), .InvalidSyntax, "cdata outside root")
+	ExpectXmlErr(t, w1.StartElement("1bad", []), .InvalidName, "invalid element name")
+	ExpectXmlErr(t, w1.StartElement("ok", [Attr("a", "1"), Attr("a", "2")]), .DuplicateAttribute, "dup attr")
+	ExpectXmlErr(t, w1.StartElement("ok", [Attr("bad<", "1")]), .InvalidName, "invalid attr name")
+	t.AssertOk(w1.StartElement("ok", [Attr("a", "<")]))
+	t.AssertOk(w1.WriteText("x"))
+	t.AssertOk(w1.EndElement())
+	let w1xml = ExpectXmlOk(t, w1.Finish(), "w1 finish")
+	t.Assert(w1xml == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ok a=\"&lt;\">x</ok>", "writer escapes raw attr < and text")
+	var w2 = XmlWriter.New()
+	ExpectXmlErr(t, w2.Finish(), .InvalidSyntax, "finish empty")
+	t.AssertOk(w2.StartElementNoAttrs("r"))
+	ExpectXmlErr(t, w2.Finish(), .InvalidSyntax, "finish unclosed")
+	ExpectXmlErr(t, w2.WriteComment("a--b"), .InvalidSyntax, "comment contains --")
+	ExpectXmlErr(t, w2.WriteComment("abc-"), .InvalidSyntax, "comment trailing -")
+	ExpectXmlErr(t, w2.WriteCdata("a]]>b"), .InvalidSyntax, "cdata contains ]]>")
+	ExpectXmlErr(t, w2.WriteProcessingInstruction("xml", "x"), .InvalidSyntax, "PI target xml")
+	ExpectXmlErr(t, w2.WriteProcessingInstruction("pi", "a?>b"), .InvalidSyntax, "PI data ?>")
+	ExpectXmlErr(t, w2.WriteText("bad\0"), .InvalidCharacter, "NUL in text")
+	ExpectXmlErr(t, w2.EndElementNamed("wrong"), .MismatchedTag, "wrong end name")
+	t.AssertOk(w2.EndElementNamed("r"))
+	ExpectXmlErr(t, w2.EndElement(), .MismatchedTag, "extra end")
+	ExpectXmlErr(t, w2.StartElement("second", []), .InvalidSyntax, "multiple root")
+	// Depth / attribute limits on writer.
+	let limDepth = XmlLimits.New(2, 4, 1024)
+	var wd = XmlWriter.NewWith(limDepth)
+	t.AssertOk(wd.StartElementNoAttrs("a"))
+	t.AssertOk(wd.StartElementNoAttrs("b"))
+	ExpectXmlErr(t, wd.StartElementNoAttrs("c"), .LimitExceeded, "writer maxDepth")
+	wd = XmlWriter.NewWith(XmlLimits.New(4, 1, 1024))
+	ExpectXmlErr(t, wd.StartElement("a", [Attr("x", "1"), Attr("y", "2")]), .LimitExceeded, "writer maxAttributes")
+	wd = XmlWriter.NewWith(XmlLimits.New(-1, 4, 1024))
+	ExpectXmlErr(t, wd.StartElementNoAttrs("a"), .InvalidLimits, "writer invalid limits")
+	// Escape helpers reject invalid input characters.
+	ExpectXmlErr(t, EscapeText("bad\x01"), .InvalidCharacter, "escape control char")
+	ExpectXmlErr(t, EscapeAttributeValue("bad\0"), .InvalidCharacter, "escape NUL")
+	// Writer maxBytes boundary: "<r/>" is exactly 4 bytes.
+	var wb = XmlWriter.NewWith(XmlLimits.New(4, 4, 4))
+	t.AssertOk(wb.EmptyElementNoAttrs("r"))
+	let wbOut = ExpectXmlOk(t, wb.Finish(), "writer maxBytes exact pass")
+	t.Equal(wbOut, "<r/>")
+	var wb2 = XmlWriter.NewWith(XmlLimits.New(4, 4, 3))
+	ExpectXmlErr(t, wb2.EmptyElementNoAttrs("r"), .LimitExceeded, "writer maxBytes exact+1 fail")
+	var wb3 = XmlWriter.NewWith(XmlLimits.New(4, 4, 10))
+	ExpectXmlErr(t, wb3.WriteXmlDecl(), .LimitExceeded, "writer declaration maxBytes fail")
+	var wb4 = XmlWriter.NewWith(XmlLimits.New(4, 4, 7))
+	t.AssertOk(wb4.StartElementNoAttrs("r"))
+	ExpectXmlErr(t, wb4.WriteText("&"), .LimitExceeded, "writer escaped text budget fail")
+}
+
+@Test
+fun TestErrorFormattingAndLimitsDefaults(t: ^testing.Test) {
+	let e = XmlError.InvalidSyntax("detail")
+	t.Equal(e.ToString(), "xml: invalid syntax: detail")
+	let e2 = XmlError.UnsupportedEntity("")
+	t.Equal(e2.ToString(), "xml: unsupported entity or DTD")
+	t.Equal(e2.Kind(), XmlErrorKind.UnsupportedEntity)
+	let kinds: List[XmlErrorKind] = [.InvalidSyntax, .UnexpectedEof, .MismatchedTag, .DuplicateAttribute, .InvalidAttribute, .InvalidName, .InvalidCharacter, .InvalidUtf8, .UnsupportedEntity, .UnsupportedEncoding, .LimitExceeded, .InvalidLimits]
+	var i = 0
+	for i < kinds.Len() {
+		let ex = XmlError.New(kinds[i], "m")
+		t.Assert(ex.ToString().StartsWith("xml: "), "prefix for kind " + i.ToString())
+		t.Assert(ex.ToString().Len() > 5, "kind text for " + i.ToString())
+		i += 1
+	}
+	let lim = XmlLimits.Default()
+	t.Equal(lim.maxDepth, 128)
+	t.Equal(lim.maxAttributes, 256)
+	t.Equal(lim.maxBytes, 33554432)
+	t.Assert(lim.IsValid(), "default limits valid")
+	t.Assert(!XmlLimits.New(-1, 0, 0).IsValid(), "negative depth invalid")
+	t.Assert(!XmlLimits.New(0, -1, 0).IsValid(), "negative attrs invalid")
+	t.Assert(!XmlLimits.New(0, 0, -1).IsValid(), "negative bytes invalid")
+}
+
+@Test
+fun TestMiscValidConstructs(t: ^testing.Test) {
+	let doc = MustParseXml(t, "<?pi?><root/><!--after-->")
+	t.Equal(DocSignature(doc), "P(pi|)S(root)E(root)M(after)", "PI without data and trailing comment")
+	let doc2 = MustParseXml(t, "<a></a >")
+	t.Equal(doc2.root, 1 as I32, "trailing whitespace in end tag")
+	let doc3 = MustParseXml(t, "﻿<?xml version='1.0' encoding='utf-8' standalone='no'?><r/>")
+	t.Assert(doc3.hasDecl, "BOM + single-quoted declaration")
+	t.Equal(doc3.encoding, "utf-8")
+	t.Equal(doc3.standalone, "no")
+	let out = ExpectXmlOk(t, doc3.ToXml(), "utf-8 decl roundtrip")
+	t.Assert(out.StartsWith("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>"), "decl preserves encoding spelling")
+	let doc4 = MustParseXml(t, "<r>a &amp; b &lt; c &gt; d &apos; e &quot; f</r>")
+	t.Equal(doc4.TextContent(doc4.root), "a & b < c > d ' e \" f")
+
+	let stylesheet = "<?xml-stylesheet type=\"text/xsl\" href=\"style.xsl\"?><r/>"
+	let doc5 = MustParseXml(t, stylesheet)
+	let evs = ExpectXmlOk(t, ReadEvents(stylesheet), "stylesheet PI events")
+	let sig = EventsSignature(evs)
+	t.Assert(sig.StartsWith("P(xml-stylesheet|"), "xml-stylesheet target allowed as PI")
+	t.Equal(doc5.root, 2 as I32)
+}
+
+@Test
+fun TestMalformedMatrix(t: ^testing.Test) {
+	TestRejectMalformed(t, "", .InvalidSyntax, "empty document")
+	TestRejectMalformed(t, "   \n\t", .InvalidSyntax, "whitespace only")
+	TestRejectMalformed(t, "<a>", .UnexpectedEof, "unclosed element")
+	TestRejectMalformed(t, "<a></b>", .MismatchedTag, "mismatched end")
+	TestRejectMalformed(t, "</a>", .MismatchedTag, "unexpected end")
+	TestRejectMalformed(t, "<a/><b/>", .InvalidSyntax, "multiple roots")
+	TestRejectMalformed(t, "<a/>trailing", .InvalidSyntax, "text after root")
+	TestRejectMalformed(t, "leading<a/>", .InvalidSyntax, "text before root")
+	TestRejectMalformed(t, "<a b=\"1\" b=\"2\"/>", .DuplicateAttribute, "duplicate attr")
+	TestRejectMalformed(t, "<a b=1/>", .InvalidAttribute, "unquoted attr")
+	TestRejectMalformed(t, "<a b=\"<\"/>", .InvalidAttribute, "raw < in attr")
+	TestRejectMalformed(t, "<a b=\"1\"c=\"2\"/>", .InvalidSyntax, "missing attr whitespace")
+	TestRejectMalformed(t, "<a b/>", .InvalidSyntax, "missing attr =")
+	TestRejectMalformed(t, "<a b=\"1\"></a", .UnexpectedEof, "unterminated end tag")
+	TestRejectMalformed(t, "< a/>", .InvalidName, "space after <")
+	TestRejectMalformed(t, "<1a/>", .InvalidName, "invalid element start")
+	TestRejectMalformed(t, "<a b=\"1\" / >", .InvalidSyntax, "broken self close")
+	TestRejectMalformed(t, "<a>b]]>c</a>", .InvalidSyntax, "]]> in text")
+	TestRejectMalformed(t, "<!-- bad -- comment --><a/>", .InvalidSyntax, "-- in comment")
+	TestRejectMalformed(t, "<!-- unclosed", .UnexpectedEof, "unterminated comment")
+	TestRejectMalformed(t, "<![CDATA[x]]>", .InvalidSyntax, "cdata outside root")
+	TestRejectMalformed(t, "<a><![CDATA[x</a>", .UnexpectedEof, "unterminated cdata")
+	TestRejectMalformed(t, "<?xml version=\"1.0\"?>", .InvalidSyntax, "decl without root")
+	TestRejectMalformed(t, "<?xml version=\"1.1\"?><a/>", .InvalidSyntax, "xml 1.1 rejected")
+	TestRejectMalformed(t, "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>", .UnsupportedEncoding, "non-utf8 encoding")
+	TestRejectMalformed(t, "<?xml encoding=\"UTF-8\"?><a/>", .InvalidSyntax, "missing version")
+	TestRejectMalformed(t, "<a><?xml version=\"1.0\"?></a>", .InvalidSyntax, "late xml decl")
+	TestRejectMalformed(t, "<!DOCTYPE html><html/>", .UnsupportedEntity, "doctype")
+	TestRejectMalformed(t, "<!ENTITY x \"y\"><a/>", .UnsupportedEntity, "entity declaration")
+	TestRejectMalformed(t, "<a>&unknown;</a>", .UnsupportedEntity, "unknown entity")
+	TestRejectMalformed(t, "<a b=\"&unknown;\"/>", .UnsupportedEntity, "unknown entity in attr")
+	TestRejectMalformed(t, "<a>&amp</a>", .InvalidSyntax, "unterminated entity")
+	TestRejectMalformed(t, "<a>&;</a>", .InvalidSyntax, "empty entity")
+	TestRejectMalformed(t, "<a>&#;</a>", .InvalidSyntax, "empty char ref")
+	TestRejectMalformed(t, "<a>&#x;</a>", .InvalidSyntax, "empty hex ref")
+	TestRejectMalformed(t, "<a>&#xZZ;</a>", .InvalidSyntax, "bad hex ref digit")
+	TestRejectMalformed(t, "<a>&#0;</a>", .InvalidCharacter, "NUL char ref")
+	TestRejectMalformed(t, "<a>&#xD800;</a>", .InvalidCharacter, "surrogate char ref")
+	TestRejectMalformed(t, "<a>&#x110000;</a>", .InvalidCharacter, "out of range char ref")
+	TestRejectMalformed(t, "<a><?xml version=\"1.0\"?></a>", .InvalidSyntax, "reserved PI target")
+	TestRejectMalformed(t, "<a><b></a></b>", .MismatchedTag, "crossed tags")
+}
+
+@Test
+fun TestInvalidUtf8AndXmlControlCharacters(t: ^testing.Test) {
+	var sb = StringBuilder.New()
+	sb.Append("<a>")
+	sb.AppendByte(0xFF as U8)
+	sb.Append("</a>")
+	TestRejectMalformed(t, sb.Build(), .InvalidUtf8, "invalid UTF-8 byte")
+
+	sb = StringBuilder.New()
+	sb.Append("<a>")
+	sb.AppendByte(0 as U8)
+	sb.Append("</a>")
+	TestRejectMalformed(t, sb.Build(), .InvalidCharacter, "NUL byte")
+
+	sb = StringBuilder.New()
+	sb.Append("<a>")
+	sb.AppendByte(0x01 as U8)
+	sb.Append("</a>")
+	TestRejectMalformed(t, sb.Build(), .InvalidCharacter, "control 0x01")
+
+	// Overlong 3-byte UTF-8 encoding of NUL.
+	sb = StringBuilder.New()
+	sb.Append("<a>")
+	sb.AppendByte(0xE0 as U8)
+	sb.AppendByte(0x80 as U8)
+	sb.AppendByte(0x80 as U8)
+	sb.Append("</a>")
+	TestRejectMalformed(t, sb.Build(), .InvalidUtf8, "overlong UTF-8")
+
+	// UTF-8 encoded surrogate U+D800.
+	sb = StringBuilder.New()
+	sb.Append("<a>")
+	sb.AppendByte(0xED as U8)
+	sb.AppendByte(0xA0 as U8)
+	sb.AppendByte(0x80 as U8)
+	sb.Append("</a>")
+	TestRejectMalformed(t, sb.Build(), .InvalidUtf8, "UTF-8 surrogate")
+
+	// Truncated 4-byte sequence at EOF.
+	sb = StringBuilder.New()
+	sb.Append("<a>")
+	sb.AppendByte(0xF0 as U8)
+	sb.AppendByte(0x9F as U8)
+	TestRejectMalformed(t, sb.Build(), .InvalidUtf8, "truncated UTF-8")
+}

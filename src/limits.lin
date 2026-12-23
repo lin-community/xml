@@ -1,0 +1,36 @@
+//! Resource budgets enforced before XML parsing, DOM allocation, or writer emission.
+
+/// Default maximum element nesting depth (`128`).
+pub const DEFAULT_MAX_DEPTH: I64 = 128
+/// Default maximum number of attributes on a single element (`256`).
+pub const DEFAULT_MAX_ATTRIBUTES: I64 = 256
+/// Default maximum input size in bytes (`32 MiB`).
+pub const DEFAULT_MAX_BYTES: I64 = 33554432
+
+/// Resource limits enforced by `XmlReader`, `XmlDoc.Parse*`, and `XmlWriter`.
+pub struct XmlLimits {
+	pub maxDepth: I64 = 128
+	pub maxAttributes: I64 = 256
+	pub maxBytes: I64 = 33554432
+}
+
+def XmlLimits {
+	/// Returns the default limits: `maxDepth = 128`, `maxAttributes = 256`, `maxBytes = 32 MiB`.
+	pub fun Default() -> XmlLimits {
+		XmlLimits{
+			maxDepth: DEFAULT_MAX_DEPTH
+			maxAttributes: DEFAULT_MAX_ATTRIBUTES
+			maxBytes: DEFAULT_MAX_BYTES
+		}
+	}
+
+	/// Creates custom limits. All values must be non-negative.
+	pub fun New(maxDepth: I64, maxAttributes: I64, maxBytes: I64) -> XmlLimits {
+		XmlLimits{ maxDepth: maxDepth; maxAttributes: maxAttributes; maxBytes: maxBytes }
+	}
+
+	/// Returns `true` when every limit is non-negative.
+	pub fun IsValid(self) -> Bool {
+		self.maxDepth >= 0 && self.maxAttributes >= 0 && self.maxBytes >= 0
+	}
+}

@@ -1,0 +1,159 @@
+//! Entity decoding, character-reference decoding, and XML line-ending normalization.
+
+fun NormalizeNewlines(bs: Slice[U8]) -> String {
+	let n = bs.Len()
+	var hasCr = false
+	var i: I64 = 0
+	for i < n && !hasCr {
+		if bs[i] == b'\r' {
+			hasCr = true
+		}
+		i += 1
+	}
+	if !hasCr { return String.FromBytes(bs) }
+	var sb = StringBuilder.WithCapacity(n)
+	var segStart: I64 = 0
+	i = 0
+	for i < n {
+		if bs[i] == b'\r' {
+			if i > segStart {
+				sb.AppendSlice(bs[segStart..i])
+			}
+			sb.AppendByte(b'\n')
+			i += 1
+			if i < n && bs[i] == b'\n' {
+				i += 1
+			}
+			segStart = i
+		} else {
+			i += 1
+		}
+	}
+	if segStart < n {
+		sb.AppendSlice(bs[segStart..n])
+	}
+	sb.Build()
+}
+
+fun IsEntityNameByte(b: U8) -> Bool {
+	if b >= 0x80 as U8 { return true }
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-' || b == b'.' || b == b':'
+}
+
+struct DecodedEntity {
+	cp: U32
+	next: I64
+}
+
+fun DecodeEntityRef(bs: Slice[U8], start: I64) -> DecodedEntity ! XmlError {
+	let n = bs.Len()
+	if start + 1 >= n {
+		return .Err(XmlError.InvalidSyntax("unterminated entity reference at byte " + start.ToString()))
+	}
+	let b1 = bs[start + 1]
+	if b1 == b'#' {
+		var i = start + 2
+		if i >= n {
+			return .Err(XmlError.InvalidSyntax("unterminated character reference at byte " + start.ToString()))
+		}
+		var hex = false
+		if bs[i] == b'x' {
+			hex = true
+			i += 1
+		}
+		let digitsStart = i
+		var cp: U32 = 0 as U32
+		var over = false
+		for i < n && bs[i] != b';' {
+			let d = bs[i]
+			var val: I64 = -1
+			if d >= b'0' && d <= b'9' {
+				val = (d - b'0') as I64
+			} else if hex && d >= b'a' && d <= b'f' {
+				val = (d - b'a' + 10) as I64
+			} else if hex && d >= b'A' && d <= b'F' {
+				val = (d - b'A' + 10) as I64
+			}
+			if val < 0 {
+				return .Err(XmlError.InvalidSyntax("invalid digit in character reference at byte " + i.ToString()))
+			}
+			let base: I64 = if hex { 16 } else { 10 }
+			let acc = cp as I64 * base + val
+			if acc > 0x10FFFF {
+				over = true
+			} else {
+				cp = acc as U32
+			}
+			i += 1
+		}
+		if i >= n || bs[i] != b';' {
+			return .Err(XmlError.InvalidSyntax("unterminated character reference at byte " + start.ToString()))
+		}
+		if i == digitsStart {
+			return .Err(XmlError.InvalidSyntax("empty character reference at byte " + start.ToString()))
+		}
+		if over || !IsXmlChar(cp) {
+			return .Err(XmlError.InvalidCharacter("character reference U+" + cp.ToString() + " is not allowed in XML 1.0"))
+		}
+		return .Ok(DecodedEntity{ cp: cp; next: i + 1 })
+	}
+	if MatchesLiteral(bs, start, "&lt;") {
+		return .Ok(DecodedEntity{ cp: b'<' as U32; next: start + 4 })
+	}
+	if MatchesLiteral(bs, start, "&gt;") {
+		return .Ok(DecodedEntity{ cp: b'>' as U32; next: start + 4 })
+	}
+	if MatchesLiteral(bs, start, "&amp;") {
+		return .Ok(DecodedEntity{ cp: b'&' as U32; next: start + 5 })
+	}
+	if MatchesLiteral(bs, start, "&apos;") {
+		return .Ok(DecodedEntity{ cp: b'\'' as U32; next: start + 6 })
+	}
+	if MatchesLiteral(bs, start, "&quot;") {
+		return .Ok(DecodedEntity{ cp: b'"' as U32; next: start + 6 })
+	}
+	var i = start + 1
+	var nameLen: I64 = 0
+	var scanning = true
+	for i < n && scanning {
+		let c = bs[i]
+		if c == b';' {
+			if nameLen == 0 {
+				return .Err(XmlError.InvalidSyntax("empty entity reference at byte " + start.ToString()))
+			}
+			let name0 = start + 1
+			let refName = String.FromBytes(bs[name0..i])
+			return .Err(XmlError.UnsupportedEntity("named entity reference &" + LabelName(refName) + "; requires DTD/ENTITY support, which is disabled"))
+		}
+		if IsEntityNameByte(c) {
+			nameLen += 1
+			i += 1
+		} else {
+			scanning = false
+		}
+	}
+	.Err(XmlError.InvalidSyntax("unterminated or malformed entity reference at byte " + start.ToString()))
+}
+
+fun PutCodepointToBuffer(var buf: Array[U8, 256], off: I64, cp: U32) -> I64 {
+	if cp <= 0x7F as U32 {
+		buf[off] = cp as U8
+		return off + 1
+	}
+	if cp <= 0x7FF as U32 {
+		buf[off] = (0xC0 as U32 | cp >> 6) as U8
+		buf[off + 1] = (0x80 as U32 | cp & 0x3F as U32) as U8
+		return off + 2
+	}
+	if cp <= 0xFFFF as U32 {
+		buf[off] = (0xE0 as U32 | cp >> 12) as U8
+		buf[off + 1] = (0x80 as U32 | cp >> 6 & 0x3F as U32) as U8
+		buf[off + 2] = (0x80 as U32 | cp & 0x3F as U32) as U8
+		return off + 3
+	}
+	buf[off] = (0xF0 as U32 | cp >> 18) as U8
+	buf[off + 1] = (0x80 as U32 | cp >> 12 & 0x3F as U32) as U8
+	buf[off + 2] = (0x80 as U32 | cp >> 6 & 0x3F as U32) as U8
+	buf[off + 3] = (0x80 as U32 | cp & 0x3F as U32) as U8
+	off + 4
+}

@@ -1,0 +1,137 @@
+//! Structured error types shared across the XML reader, arena DOM, and writer.
+
+/// Classification of XML parsing, validation, and serialization failures.
+pub enum XmlErrorKind {
+	InvalidSyntax
+	UnexpectedEof
+	MismatchedTag
+	DuplicateAttribute
+	InvalidAttribute
+	InvalidName
+	InvalidCharacter
+	InvalidUtf8
+	UnsupportedEntity
+	UnsupportedEncoding
+	LimitExceeded
+	InvalidLimits
+}
+
+def XmlErrorKind: ToString {
+	/// Returns the canonical lowercase description of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidSyntax => "invalid syntax"
+			.UnexpectedEof => "unexpected end of input"
+			.MismatchedTag => "mismatched tag"
+			.DuplicateAttribute => "duplicate attribute"
+			.InvalidAttribute => "invalid attribute"
+			.InvalidName => "invalid name"
+			.InvalidCharacter => "invalid character"
+			.InvalidUtf8 => "invalid UTF-8"
+			.UnsupportedEntity => "unsupported entity or DTD"
+			.UnsupportedEncoding => "unsupported encoding"
+			.LimitExceeded => "limit exceeded"
+			.InvalidLimits => "invalid limits"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+pub struct XmlError {
+	pub kind: XmlErrorKind
+	pub message: String
+}
+
+def XmlError {
+	/// Creates a new error with `kind` and `message`.
+	@NoGC
+	pub fun New(kind: XmlErrorKind, message: String) -> XmlError {
+		XmlError{ kind: kind; message: message }
+	}
+
+	/// Creates an `.InvalidSyntax` error.
+	@NoGC
+	pub fun InvalidSyntax(message: String) -> XmlError {
+		XmlError{ kind: .InvalidSyntax; message: message }
+	}
+
+	/// Creates an `.UnexpectedEof` error.
+	@NoGC
+	pub fun UnexpectedEof(message: String) -> XmlError {
+		XmlError{ kind: .UnexpectedEof; message: message }
+	}
+
+	/// Creates a `.MismatchedTag` error.
+	@NoGC
+	pub fun MismatchedTag(message: String) -> XmlError {
+		XmlError{ kind: .MismatchedTag; message: message }
+	}
+
+	/// Creates a `.DuplicateAttribute` error.
+	@NoGC
+	pub fun DuplicateAttribute(message: String) -> XmlError {
+		XmlError{ kind: .DuplicateAttribute; message: message }
+	}
+
+	/// Creates an `.InvalidAttribute` error.
+	@NoGC
+	pub fun InvalidAttribute(message: String) -> XmlError {
+		XmlError{ kind: .InvalidAttribute; message: message }
+	}
+
+	/// Creates an `.InvalidName` error.
+	@NoGC
+	pub fun InvalidName(message: String) -> XmlError {
+		XmlError{ kind: .InvalidName; message: message }
+	}
+
+	/// Creates an `.InvalidCharacter` error.
+	@NoGC
+	pub fun InvalidCharacter(message: String) -> XmlError {
+		XmlError{ kind: .InvalidCharacter; message: message }
+	}
+
+	/// Creates an `.InvalidUtf8` error.
+	@NoGC
+	pub fun InvalidUtf8(message: String) -> XmlError {
+		XmlError{ kind: .InvalidUtf8; message: message }
+	}
+
+	/// Creates an `.UnsupportedEntity` error.
+	@NoGC
+	pub fun UnsupportedEntity(message: String) -> XmlError {
+		XmlError{ kind: .UnsupportedEntity; message: message }
+	}
+
+	/// Creates an `.UnsupportedEncoding` error.
+	@NoGC
+	pub fun UnsupportedEncoding(message: String) -> XmlError {
+		XmlError{ kind: .UnsupportedEncoding; message: message }
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	@NoGC
+	pub fun LimitExceeded(message: String) -> XmlError {
+		XmlError{ kind: .LimitExceeded; message: message }
+	}
+
+	/// Creates an `.InvalidLimits` error.
+	@NoGC
+	pub fun InvalidLimits(message: String) -> XmlError {
+		XmlError{ kind: .InvalidLimits; message: message }
+	}
+
+	/// Returns the structured error kind.
+	@NoGC
+	pub fun Kind(self) -> XmlErrorKind {
+		self.kind
+	}
+}
+
+def XmlError: ToString {
+	/// Formats this error as `"xml: <kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "xml: " + self.kind.ToString() }
+		"xml: " + self.kind.ToString() + ": " + self.message
+	}
+}

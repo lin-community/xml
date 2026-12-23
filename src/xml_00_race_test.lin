@@ -1,0 +1,126 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun XmlRaceWorker(shared: XmlDoc, seed: U64, iters: I64) -> Bool {
+	let docs: Slice[String] = ["<a id=\"1\"><b>x</b></a>", "<?xml version=\"1.0\"?><r a=\"&amp;\">t&amp;t</r>", "<root><c>1</c><c>2</c></root>", "<r><![CDATA[hi]]><!--c--><?pi d?></r>"]
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		// Read-only shared DOM queries (mostly allocation-free) exercised concurrently.
+		if shared.NodeCount() != 6 {
+			ok = false
+		}
+		if shared.GetAttributeOr(shared.root, "id", "") != "shared-1" {
+			ok = false
+		}
+		match shared.GetAttribute(shared.root, "missing") {
+			.None => {}
+			.Some(_) => {
+				ok = false
+			}
+		}
+		match shared.NodeAt(shared.root) {
+			.Some(n) => {
+				if n.name != "root" {
+					ok = false
+				}
+				if n.attrCount != 1 as I32 {
+					ok = false
+				}
+				var c = n.firstChild
+				var children: I64 = 0
+				for c != NO_NODE && children < 8 {
+					match shared.NodeAt(c) {
+						.Some(ch) => {
+							if ch.parent != shared.root {
+								ok = false
+							}
+							c = ch.nextSibling
+						}
+						.None => {
+							ok = false
+							c = NO_NODE
+						}
+					}
+					children += 1
+				}
+				if children != 2 {
+					ok = false
+				}
+			}
+			.None => {
+				ok = false
+			}
+		}
+		// Mixed concurrent independent parse, error injection, and write every few iterations.
+		if i % 20 == 0 {
+			let idx = ((seed % 4 as U64) as I64 + i) % 4
+			match Parse(docs[idx]) {
+				.Ok(d) => {
+					if d.NodeCount() <= 0 {
+						ok = false
+					}
+					match d.ToXml() {
+						.Ok(out) => {
+							if out.Len() == 0 {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			match Parse("<broken><x></broken>") {
+				.Ok(_) => {
+					ok = false
+				}
+				.Err(e) => {
+					if e.kind != .MismatchedTag {
+						ok = false
+					}
+				}
+			}
+			match shared.ToXml() {
+				.Ok(s) => {
+					if s.Len() == 0 {
+						ok = false
+					}
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentSharedXmlRace(t: ^testing.Test) {
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (run the 8-coroutine shared-DOM race test
+	// before allocation-heavy sequential tests; keep high-churn parsing periodic to avoid stale
+	// race shadow addresses reused by 0.20.2's race checker).
+	let shared = MustParseXml(t, "<root id=\"shared-1\"><item>alpha-</item><item>beta</item></root>")
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let seed = 0xC0FFEE as U64 + w as U64
+		tasks.Push(spawn XmlRaceWorker(shared, seed, 220))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "8 concurrent workers completed shared DOM reads, independent parses, error injection, and serialization without errors")
+}

@@ -1,0 +1,84 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BuildStressXml(rows: I64) -> String {
+	let sb = StringBuilder.WithCapacity(rows * 110 + 128)
+	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog>")
+	var i: I64 = 0
+	for i < rows {
+		sb.Append("<row id=\"")
+		sb.AppendI64(i)
+		sb.Append("\" k=\"v")
+		sb.AppendI64(i % 10000)
+		sb.Append("\"><name>Item ")
+		sb.AppendI64(i)
+		sb.Append(" &amp; co</name><value>")
+		sb.AppendI64((i * 7919 + 13) % 1000000)
+		sb.Append(" &lt;ok&gt;</value></row>")
+		i += 1
+	}
+	sb.Append("</catalog>")
+	sb.Build()
+}
+
+@Test
+fun TestStressParse64KBRepeatedly(t: ^testing.Test) {
+	let src = BuildStressXml(724)
+	t.Assert(src.Len() >= 60000 && src.Len() <= 74000, "stress doc around 64KiB, got " + src.Len().ToString())
+	var totalNodes: I64 = 0
+	var totalText: I64 = 0
+	var iter: I64 = 0
+	for iter < 24 {
+		let doc = MustParseXml(t, src)
+		let nodes = doc.NodeCount()
+		t.Assert(nodes > 1000, "node count")
+		let text = doc.TextContent(doc.root)
+		t.Assert(text.Len() > 10000, "text length")
+		let out = ExpectXmlOk(t, doc.ToXml(), "64KB ToXml")
+		if iter % 6 == 0 {
+			let again = MustParseXml(t, out)
+			t.Equal(DocSignature(again), DocSignature(doc), "64KB roundtrip signature at iter " + iter.ToString())
+		}
+		totalNodes += nodes
+		totalText += text.Len()
+		iter += 1
+	}
+	t.Assert(totalNodes > 24 * 1000, "total nodes conserved")
+	t.Assert(totalText > 24 * 10000, "total text conserved")
+}
+
+@Test
+fun TestStressLarge256KBXml(t: ^testing.Test) {
+	let src = BuildStressXml(2830)
+	t.Assert(src.Len() >= 250000, "large doc >= 250KiB, got " + src.Len().ToString())
+	let doc = MustParseXml(t, src)
+	t.Assert(doc.NodeCount() >= 8000, "large node count, got " + doc.NodeCount().ToString())
+	let text = doc.TextContent(doc.root)
+	t.Assert(text.Len() >= 20000, "large text length")
+	let rows = doc.FindChildren(doc.root, "row")
+	t.Equal(rows.Len(), 2830, "all rows discovered")
+	let last = rows[2829]
+	t.Equal(doc.GetAttributeOr(last, "id", ""), "2829", "last row id")
+	let out = ExpectXmlOk(t, doc.ToXml(), "large ToXml")
+	t.Assert(out.Len() >= 250000, "large serialized size")
+	let again = MustParseXml(t, out)
+	t.Equal(DocSignature(again), DocSignature(doc), "large roundtrip signature")
+}
+
+@Test
+fun TestStressManySmallDocuments(t: ^testing.Test) {
+	let src = "<?xml version=\"1.0\"?><r a=\"1\" b=\"2\"><item>alpha &amp; beta</item><empty/></r>"
+	var nodes: I64 = 0
+	var i: I64 = 0
+	for i < 3000 {
+		let doc = MustParseXml(t, src)
+		nodes += doc.NodeCount()
+		if i % 500 == 0 {
+			t.Equal(doc.GetAttributeOr(doc.root, "a", ""), "1")
+			t.Equal(doc.TextContent(doc.root), "alpha & beta")
+		}
+		i += 1
+	}
+	t.Equal(nodes, 3000 * 5, "accumulated node count")
+}

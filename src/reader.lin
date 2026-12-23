@@ -1,0 +1,547 @@
+//! Pull-based XML 1.0 event reader with zero whole-tree memory retention.
+//!
+//! Security invariant: DTD and entity declarations are never processed. Any `<!DOCTYPE`,
+//! `<!ENTITY`, or non-predefined named entity reference returns `.UnsupportedEntity`.
+
+/// A pull-parser event emitted by `XmlReader.Next`.
+pub enum XmlEvent {
+	XmlDecl {
+		version: String
+		encoding: String
+		standalone: String
+	}
+	StartElement {
+		name: String
+		attributes: List[XmlAttribute]
+	}
+	EndElement(String)
+	Text(String)
+	Cdata(String)
+	Comment(String)
+	ProcessingInstruction {
+		target: String
+		data: String
+	}
+	Eof
+}
+
+/// The canonical event list for a document's XML declaration, if present.
+pub struct XmlDeclInfo {
+	pub present: Bool
+	pub version: String
+	pub encoding: String
+	pub standalone: String
+}
+
+/// Pull-based XML 1.0 reader over an in-memory UTF-8 `String`.
+pub struct XmlReader {
+	src: String
+	pos: I64
+	limits: XmlLimits
+	depth: I64
+	stack: List[String]
+	namePool: List[String]
+	reuseAttributes: Bool
+	attrBuffer: List[XmlAttribute]
+	seenRoot: Bool
+	rootClosed: Bool
+	started: Bool
+	done: Bool
+	failed: Bool
+	errKind: XmlErrorKind
+	errMessage: String
+	pendingEnd: Bool
+	declVersion: String
+	declEncoding: String
+	declStandalone: String
+	declPresent: Bool
+}
+
+def XmlReader {
+	/// Creates a reader with default `XmlLimits`.
+	pub fun New(input: String) -> XmlReader {
+		XmlReader.NewWith(input, XmlLimits.Default())
+	}
+
+	/// Creates a reader with explicit resource limits.
+	pub fun NewWith(input: String, limits: XmlLimits) -> XmlReader {
+		XmlReader{
+			src: input
+			pos: 0
+			limits: limits
+			depth: 0
+			stack: List[String].WithCapacity(16)
+			namePool: List[String].WithCapacity(16)
+			reuseAttributes: false
+			attrBuffer: List[XmlAttribute].WithCapacity(4)
+			seenRoot: false
+			rootClosed: false
+			started: false
+			done: false
+			failed: false
+			errKind: .InvalidSyntax
+			errMessage: ""
+			pendingEnd: false
+			declVersion: "1.0"
+			declEncoding: "UTF-8"
+			declStandalone: ""
+			declPresent: false
+		}
+	}
+
+	/// Returns the active resource limits.
+	pub fun Limits(self) -> XmlLimits {
+		self.limits
+	}
+
+	/// Returns the current open-element depth.
+	pub fun Depth(self) -> I64 {
+		self.depth
+	}
+
+	/// Returns the current byte offset into the input.
+	pub fun Position(self) -> I64 {
+		self.pos
+	}
+
+	/// Parses an optional XML declaration only when it appears at the absolute start.
+	pub fun Declaration(self) -> XmlDeclInfo {
+		XmlDeclInfo{
+			present: self.declPresent
+			version: self.declVersion
+			encoding: self.declEncoding
+			standalone: self.declStandalone
+		}
+	}
+
+	fun InternName(var self, bs: Slice[U8], start: I64, end: I64) -> String {
+		let ln = end - start
+		let poolLen = self.namePool.Len()
+		var i: I64 = 0
+		for i < poolLen {
+			let existing = self.namePool[i]
+			if existing.Len() == ln {
+				let eb = existing.Bytes()
+				var eq = true
+				var j: I64 = 0
+				for j < ln && eq {
+					if eb[j] != bs[start + j] {
+						eq = false
+					} else {
+						j += 1
+					}
+				}
+				if eq { return existing }
+			}
+			i += 1
+		}
+		let s = String.FromBytes(bs[start..end])
+		if poolLen < 24 {
+			self.namePool.Push(s)
+		}
+		s
+	}
+
+	fun Fail(var self, kind: XmlErrorKind, message: String) -> XmlError {
+		self.failed = true
+		self.errKind = kind
+		self.errMessage = message
+		XmlError{ kind: kind; message: message }
+	}
+
+	fun LooksLikeXmlDecl(self) -> Bool {
+		let bs = self.src.Bytes()
+		let n = bs.Len()
+		let p = self.pos
+		if p + 5 > n { return false }
+		if bs[p] != b'<' || bs[p + 1] != b'?' || bs[p + 2] != b'x' || bs[p + 3] != b'm' || bs[p + 4] != b'l' {
+			return false
+		}
+		if p + 5 == n { return true }
+		let b = bs[p + 5]
+		b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'?'
+	}
+
+	fun StartDocument(var self) -> ?XmlEvent ! XmlError {
+		self.started = true
+		if !self.limits.IsValid() {
+			return .Err(self.Fail(.InvalidLimits, "XML limits must be non-negative"))
+		}
+		let bytes = self.src.Bytes()
+		let n = bytes.Len()
+		if n > self.limits.maxBytes {
+			return .Err(self.Fail(.LimitExceeded, "input size " + n.ToString() + " exceeds maxBytes limit " + self.limits.maxBytes.ToString()))
+		}
+		match ValidateXmlBytes(bytes) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(self.Fail(e.kind, e.message))
+		}
+		var pos: I64 = 0
+		if n >= 3 && bytes[0] == 0xEF as U8 && bytes[1] == 0xBB as U8 && bytes[2] == 0xBF as U8 {
+			pos = 3
+		}
+		self.pos = pos
+		if self.LooksLikeXmlDecl() {
+			match self.ParseXmlDecl() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			return .Ok(.Some(.XmlDecl{
+				version: self.declVersion
+				encoding: self.declEncoding
+				standalone: self.declStandalone
+			}))
+		}
+		.Ok(.None)
+	}
+
+	fun ParseXmlDecl(var self) -> Unit ! XmlError {
+		let bs = self.src.Bytes()
+		let n = bs.Len()
+		var p = self.pos + 5
+		if p >= n || !IsXmlSpace(bs[p]) {
+			return .Err(self.Fail(.InvalidSyntax, "XML declaration must contain a version pseudo-attribute"))
+		}
+		var version = ""
+		var encoding = "UTF-8"
+		var standalone = ""
+		var stage: I64 = 0
+		var ended = false
+		for !ended {
+			let wsStart = p
+			for p < n && IsXmlSpace(bs[p]) {
+				p += 1
+			}
+			let hadWs = p > wsStart
+			if p >= n {
+				return .Err(self.Fail(.UnexpectedEof, "unterminated XML declaration"))
+			}
+			if p + 1 < n && bs[p] == b'?' && bs[p + 1] == b'>' {
+				if stage == 0 {
+					return .Err(self.Fail(.InvalidSyntax, "XML declaration is missing the required version pseudo-attribute"))
+				}
+				p += 2
+				ended = true
+			} else {
+				if stage > 0 && !hadWs {
+					return .Err(self.Fail(.InvalidSyntax, "missing whitespace between XML declaration pseudo-attributes"))
+				}
+				let nameStart = p
+				for p < n && (bs[p] >= b'A' && bs[p] <= b'Z' || bs[p] >= b'a' && bs[p] <= b'z') {
+					p += 1
+				}
+				if p == nameStart {
+					return .Err(self.Fail(.InvalidSyntax, "invalid pseudo-attribute name in XML declaration at byte " + p.ToString()))
+				}
+				let pname = self.InternName(bs, nameStart, p)
+				for p < n && IsXmlSpace(bs[p]) {
+					p += 1
+				}
+				if p >= n || bs[p] != b'=' {
+					return .Err(self.Fail(.InvalidSyntax, "expected '=' in XML declaration at byte " + p.ToString()))
+				}
+				p += 1
+				for p < n && IsXmlSpace(bs[p]) {
+					p += 1
+				}
+				if p >= n {
+					return .Err(self.Fail(.UnexpectedEof, "unterminated XML declaration"))
+				}
+				let q = bs[p]
+				if q != b'"' && q != b'\'' {
+					return .Err(self.Fail(.InvalidSyntax, "XML declaration values must be quoted"))
+				}
+				p += 1
+				let valStart = p
+				for p < n && bs[p] != q {
+					if bs[p] == b'<' || bs[p] == b'&' {
+						return .Err(self.Fail(.InvalidSyntax, "invalid character in XML declaration value at byte " + p.ToString()))
+					}
+					p += 1
+				}
+				if p >= n {
+					return .Err(self.Fail(.UnexpectedEof, "unterminated XML declaration value"))
+				}
+				let value = String.FromBytes(bs[valStart..p])
+				p += 1
+				if pname == "version" {
+					if stage != 0 {
+						return .Err(self.Fail(.InvalidSyntax, "XML declaration version must appear once and first"))
+					}
+					if value != "1.0" {
+						return .Err(self.Fail(.InvalidSyntax, "only XML version 1.0 is supported; got \"" + LabelName(value) + "\""))
+					}
+					version = value
+					stage = 1
+				} else if pname == "encoding" {
+					if stage != 1 {
+						return .Err(self.Fail(.InvalidSyntax, "XML declaration encoding is out of order or duplicated"))
+					}
+					if !IsEncName(value) {
+						return .Err(self.Fail(.InvalidSyntax, "invalid encoding name in XML declaration"))
+					}
+					if !AsciiEqualIgnoreCase(value, "UTF-8") {
+						return .Err(self.Fail(.UnsupportedEncoding, "only UTF-8 XML documents are supported; got \"" + LabelName(value) + "\""))
+					}
+					encoding = value
+					stage = 2
+				} else if pname == "standalone" {
+					if stage == 0 || stage >= 3 {
+						return .Err(self.Fail(.InvalidSyntax, "XML declaration standalone is out of order or duplicated"))
+					}
+					if value != "yes" && value != "no" {
+						return .Err(self.Fail(.InvalidSyntax, "XML declaration standalone must be \"yes\" or \"no\""))
+					}
+					standalone = value
+					stage = 3
+				} else {
+					return .Err(self.Fail(.InvalidSyntax, "unknown XML declaration pseudo-attribute \"" + LabelName(pname) + "\""))
+				}
+			}
+		}
+		self.pos = p
+		self.declVersion = version
+		self.declEncoding = encoding
+		self.declStandalone = standalone
+		self.declPresent = true
+		.Ok(.())
+	}
+
+	// Internal zero-allocation attribute-buffer variant used by the arena DOM builder.
+	fun NextBuffered(var self) -> XmlEvent ! XmlError {
+		self.reuseAttributes = true
+		let ev = self.Next()
+		self.reuseAttributes = false
+		ev
+	}
+
+	/// Returns the next pull event, or a fatal structured error (sticky for the reader).
+	pub fun Next(var self) -> XmlEvent ! XmlError {
+		if self.failed {
+			return .Err(XmlError{ kind: self.errKind; message: self.errMessage })
+		}
+		if !self.started {
+			match self.StartDocument() {
+				.Err(e) => return .Err(e)
+				.Ok(opt) => {
+					match opt {
+						.Some(ev) => return .Ok(ev)
+						.None => {}
+					}
+				}
+			}
+		}
+		if self.pendingEnd {
+			self.pendingEnd = false
+			let name = match self.stack.Pop() {
+				.Some(v) => v
+				.None => return .Err(self.Fail(.MismatchedTag, "internal stack underflow"))
+			}
+			self.depth -= 1
+			if self.depth == 0 {
+				self.rootClosed = true
+			}
+			return .Ok(.EndElement(name))
+		}
+		if self.done { return .Ok(.Eof) }
+		self.Step()
+	}
+
+	fun Step(var self) -> XmlEvent ! XmlError {
+		let bs = self.src.Bytes()
+		let n = bs.Len()
+		for true {
+			if self.pos >= n {
+				if self.depth > 0 {
+					let top = if self.stack.Len() > 0 { self.stack[self.stack.Len() - 1] } else { "" }
+					return .Err(self.Fail(.UnexpectedEof, "unexpected end of input; unclosed element <" + LabelName(top) + ">"))
+				}
+				if !self.seenRoot {
+					return .Err(self.Fail(.InvalidSyntax, "document has no root element"))
+				}
+				self.done = true
+				return .Ok(.Eof)
+			}
+			let b = bs[self.pos]
+			if b == b'<' { return self.ParseMarkup() }
+			let text = match self.ParseTextChunk() {
+				.Ok(t) => t
+				.Err(e) => return .Err(e)
+			}
+			if self.depth > 0 { return .Ok(.Text(text)) }
+		}
+		.Ok(.Eof)
+	}
+
+	fun ParseTextChunk(var self) -> String ! XmlError {
+		let bs = self.src.Bytes()
+		let n = bs.Len()
+		let p0 = self.pos
+		if self.depth == 0 {
+			var p = p0
+			for p < n && bs[p] != b'<' {
+				if !IsXmlSpace(bs[p]) {
+					let where = if self.seenRoot { "after the root element" } else { "before the root element" }
+					return .Err(self.Fail(.InvalidSyntax, "character data is not allowed " + where + " at byte " + p.ToString()))
+				}
+				p += 1
+			}
+			self.pos = p
+			return .Ok("")
+		}
+		// Fast path: plain text slice without entity or CR normalization.
+		var i = p0
+		var needSlow = false
+		var scanEnd = false
+		for !scanEnd {
+			if i >= n {
+				scanEnd = true
+			} else {
+				let c = bs[i]
+				if c == b'<' {
+					scanEnd = true
+				} else if c == b'&' || c == b'\r' {
+					needSlow = true
+					scanEnd = true
+				} else if c == b']' && i + 2 < n && bs[i + 1] == b']' && bs[i + 2] == b'>' {
+					return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + i.ToString()))
+				} else {
+					i += 1
+				}
+			}
+		}
+		if !needSlow {
+			self.pos = i
+			return .Ok(String.FromBytes(bs[p0..i]))
+		}
+		// Slow path: decode entities/CR into a stack buffer for short text, else StringBuilder.
+		var rawEnd = i
+		for rawEnd < n && bs[rawEnd] != b'<' {
+			rawEnd += 1
+		}
+		let rawLen = rawEnd - p0
+		if rawLen <= 256 {
+			var buf: Array[U8, 256] = Array.Zero()
+			var outLen: I64 = 0
+			var k = p0
+			for k < i {
+				buf[outLen] = bs[k]
+				outLen += 1
+				k += 1
+			}
+			var p = i
+			var done = false
+			for !done {
+				if p >= n {
+					done = true
+				} else {
+					let c = bs[p]
+					if c == b'<' {
+						done = true
+					} else if c == b']' && p + 2 < n && bs[p + 1] == b']' && bs[p + 2] == b'>' {
+						return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + p.ToString()))
+					} else if c == b'&' {
+						match DecodeEntityRef(bs, p) {
+							.Ok(d) => {
+								outLen = PutCodepointToBuffer(var buf, outLen, d.cp)
+								p = d.next
+							}
+							.Err(e) => return .Err(self.Fail(e.kind, e.message))
+						}
+					} else if c == b'\r' {
+						buf[outLen] = b'\n'
+						outLen += 1
+						p += 1
+						if p < n && bs[p] == b'\n' {
+							p += 1
+						}
+					} else {
+						buf[outLen] = c
+						outLen += 1
+						p += 1
+					}
+				}
+			}
+			self.pos = p
+			let sl = buf.AsSlice()
+			return .Ok(String.FromBytes(sl[0..outLen]))
+		}
+		var cap = rawLen
+		if cap < 8 {
+			cap = 8
+		}
+		var sb = StringBuilder.WithCapacity(cap)
+		if i > p0 {
+			sb.AppendSlice(bs[p0..i])
+		}
+		var segStart = i
+		var done = false
+		for !done {
+			if i >= n {
+				if i > segStart {
+					sb.AppendSlice(bs[segStart..i])
+				}
+				done = true
+			} else {
+				let c = bs[i]
+				if c == b'<' {
+					if i > segStart {
+						sb.AppendSlice(bs[segStart..i])
+					}
+					done = true
+				} else if c == b']' && i + 2 < n && bs[i + 1] == b']' && bs[i + 2] == b'>' {
+					return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + i.ToString()))
+				} else if c == b'&' {
+					if i > segStart {
+						sb.AppendSlice(bs[segStart..i])
+					}
+					match DecodeEntityRef(bs, i) {
+						.Ok(d) => {
+							AppendCodepoint(var sb, d.cp)
+							i = d.next
+						}
+						.Err(e) => return .Err(self.Fail(e.kind, e.message))
+					}
+					segStart = i
+				} else if c == b'\r' {
+					if i > segStart {
+						sb.AppendSlice(bs[segStart..i])
+					}
+					sb.AppendByte(b'\n')
+					i += 1
+					if i < n && bs[i] == b'\n' {
+						i += 1
+					}
+					segStart = i
+				} else {
+					i += 1
+				}
+			}
+		}
+		self.pos = i
+		.Ok(sb.Build())
+	}
+}
+
+/// Reads all events from `input` using default limits.
+pub fun ReadEvents(input: String) -> List[XmlEvent] ! XmlError {
+	ReadEventsWith(input, XmlLimits.Default())
+}
+
+/// Reads all events from `input` using explicit limits.
+pub fun ReadEventsWith(input: String, limits: XmlLimits) -> List[XmlEvent] ! XmlError {
+	var reader = XmlReader.NewWith(input, limits)
+	let events: List[XmlEvent] = []
+	var done = false
+	for !done {
+		let ev = try reader.Next()
+		events.Push(ev)
+		match ev {
+			.Eof => {
+				done = true
+			}
+			_ => {}
+		}
+	}
+	.Ok(events)
+}

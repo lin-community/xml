@@ -1,0 +1,179 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun BuildElementWithAttrs(count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 12 + 8)
+	sb.Append("<r")
+	var i: I64 = 0
+	for i < count {
+		sb.Append(" a")
+		sb.AppendI64(i)
+		sb.Append("=\"v\"")
+		i += 1
+	}
+	sb.Append("/>")
+	sb.Build()
+}
+
+fun BuildBillionLaughs() -> String {
+	let sb = StringBuilder.New()
+	sb.Append("<?xml version=\"1.0\"?><!DOCTYPE lolz [")
+	sb.Append("<!ENTITY lol \"lol\">")
+	sb.Append("<!ENTITY lol1 \"&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;\">")
+	sb.Append("<!ENTITY lol2 \"&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;\">")
+	sb.Append("<!ENTITY lol3 \"&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;\">")
+	sb.Append("<!ENTITY lol4 \"&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;\">")
+	sb.Append("<!ENTITY lol5 \"&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;\">")
+	sb.Append("]><lolz>&lol5;</lolz>")
+	sb.Build()
+}
+
+@Test
+fun TestAdversarialNesting100AndDepthLimits(t: ^testing.Test) {
+	let src100 = NestXml(100, true)
+	let doc = MustParseXml(t, src100)
+	t.Equal(doc.TextContent(doc.root), "v", "100-level text")
+	let out = ExpectXmlOk(t, doc.ToXml(), "100-level ToXml")
+	t.Equal(out, src100, "100-level canonical roundtrip")
+
+	// Default maxDepth = 128 passes at exactly 128 and rejects 129.
+	let src128 = NestXml(128, true)
+	let doc128 = MustParseXml(t, src128)
+	t.Equal(doc128.TextContent(doc128.root), "v", "128-level passes default")
+	let src129 = NestXml(129, true)
+	ExpectXmlErr(t, Parse(src129), .LimitExceeded, "129-level rejected by default maxDepth")
+	ExpectXmlErr(t, ReadEvents(src129), .LimitExceeded, "reader 129-level rejected")
+
+	// Custom maxDepth boundary: 8 passes, 9 fails; 0 rejects any element.
+	let lim8 = XmlLimits.New(8, 16, 4096)
+	let doc8 = ExpectXmlOk(t, ParseWith(NestXml(8, true), lim8), "depth 8 limit pass")
+	t.Equal(doc8.TextContent(doc8.root), "v")
+	ExpectXmlErr(t, ParseWith(NestXml(9, true), lim8), .LimitExceeded, "depth 9 limit fail")
+	ExpectXmlErr(t, ParseWith(NestXml(9, true), XmlLimits.New(0, 16, 4096)), .LimitExceeded, "depth 0 rejects")
+	// Self-closing elements also count toward depth.
+	let lim2 = XmlLimits.New(2, 4, 1024)
+	_ = t.AssertOk(ParseWith("<a><b/></a>", lim2))
+	ExpectXmlErr(t, ParseWith("<a><b><c/></b></a>", lim2), .LimitExceeded, "self-closing depth 3 rejected")
+
+	// Pathological 5,000-level input is cut off at the depth budget.
+	let deep5000 = NestXml(5000, false)
+	ExpectXmlErr(t, Parse(deep5000), .LimitExceeded, "5000-level nesting rejected")
+}
+
+@Test
+fun TestAdversarialEntityBombsAndXXE(t: ^testing.Test) {
+	// Billion-laughs style entity expansion bomb: must be rejected before any expansion.
+	let laughs = BuildBillionLaughs()
+	ExpectXmlErr(t, Parse(laughs), .UnsupportedEntity, "billion laughs Parse")
+	ExpectXmlErr(t, ReadEvents(laughs), .UnsupportedEntity, "billion laughs ReadEvents")
+	ExpectXmlErr(t, XmlDoc.Parse(laughs), .UnsupportedEntity, "billion laughs XmlDoc.Parse")
+
+	// External entity (XXE) variants, including file:// and http:// system identifiers.
+	let xxe1 = "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><foo>&xxe;</foo>"
+	ExpectXmlErr(t, Parse(xxe1), .UnsupportedEntity, "XXE file entity")
+	let xxe2 = "<!DOCTYPE foo SYSTEM \"http://evil.example/xxe.dtd\"><foo/>"
+	ExpectXmlErr(t, Parse(xxe2), .UnsupportedEntity, "XXE external DTD")
+	let xxe3 = "<!DOCTYPE foo PUBLIC \"-//W3C//DTD XHTML 1.0//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1.dtd\"><foo/>"
+	ExpectXmlErr(t, Parse(xxe3), .UnsupportedEntity, "XXE public DTD")
+	let xxe4 = "<!ENTITY xxe SYSTEM \"file:///etc/passwd\"><foo>&xxe;</foo>"
+	ExpectXmlErr(t, Parse(xxe4), .UnsupportedEntity, "direct ENTITY declaration")
+	let xxe5 = "<!DOCTYPE foo [<!ENTITY % pe SYSTEM \"http://evil.example/pe\">%pe;]><foo/>"
+	ExpectXmlErr(t, Parse(xxe5), .UnsupportedEntity, "parameter entity DTD")
+
+	// Non-predefined named entities are rejected even without a DOCTYPE.
+	ExpectXmlErr(t, Parse("<foo>&xxe;</foo>"), .UnsupportedEntity, "named entity without DTD")
+	ExpectXmlErr(t, Parse("<foo a=\"&xxe;\"/>"), .UnsupportedEntity, "named entity in attribute")
+	ExpectXmlErr(t, Parse("<foo>&nbsp;</foo>"), .UnsupportedEntity, "HTML entity rejected")
+	ExpectXmlErr(t, Parse("<foo>&foo-bar;</foo>"), .UnsupportedEntity, "unknown named entity")
+
+	// Huge entity-reference name does not trigger DTD expansion and returns quickly.
+	let hugeRef = "<foo>&" + "a".Repeat(20000) + ";</foo>"
+	ExpectXmlErr(t, Parse(hugeRef), .UnsupportedEntity, "huge named entity reference")
+
+	// Predefined entities and numeric character references remain allowed.
+	let okDoc = MustParseXml(t, "<foo>&lt;&gt;&amp;&apos;&quot;&#65;&#x1F600;</foo>")
+	t.Equal(okDoc.TextContent(okDoc.root), "<>&'\"A😀", "predefined refs still decode")
+
+	// Reader sticky error after UnsupportedEntity.
+	var r = XmlReader.New(xxe1)
+	let e1 = t.AssertErr(r.Next())
+	t.Equal(e1.kind, XmlErrorKind.UnsupportedEntity)
+	let e2 = t.AssertErr(r.Next())
+	t.Equal(e2.kind, XmlErrorKind.UnsupportedEntity)
+	t.Equal(e2.message, e1.message)
+	t.Assert(e1.ToString().StartsWith("xml: "), "XXE error prefix")
+}
+
+@Test
+fun TestAdversarialAttributeAndByteLimits(t: ^testing.Test) {
+	// Default maxAttributes = 256: exact count passes, 257 fails.
+	let attrs256 = BuildElementWithAttrs(256)
+	let doc256 = MustParseXml(t, attrs256)
+	t.Equal(doc256.AttributeCount(doc256.root), 256, "256 attrs accepted by default")
+	t.Equal(doc256.Attributes(doc256.root).Len(), 256, "256 attrs materialize")
+	ExpectXmlErr(t, Parse(BuildElementWithAttrs(257)), .LimitExceeded, "257 attrs rejected by default")
+
+	// Custom maxAttributes boundaries pass/fail on both sides.
+	let lim2 = XmlLimits.New(16, 2, 4096)
+	_ = t.AssertOk(ParseWith("<r a=\"1\" b=\"2\"/>", lim2))
+	ExpectXmlErr(t, ParseWith("<r a=\"1\" b=\"2\" c=\"3\"/>", lim2), .LimitExceeded, "3 attrs with maxAttributes=2")
+	_ = t.AssertOk(ParseWith("<r/>", XmlLimits.New(16, 0, 4096)))
+	ExpectXmlErr(t, ParseWith("<r a=\"1\"/>", XmlLimits.New(16, 0, 4096)), .LimitExceeded, "attr with maxAttributes=0")
+
+	// maxBytes boundary: exact length passes, one byte over fails.
+	let small = "<r>" + "a".Repeat(95) + "</r>"
+	let n = small.Len()
+	let exact = XmlLimits.New(128, 256, n)
+	let docSmall = ExpectXmlOk(t, ParseWith(small, exact), "maxBytes exact pass")
+	t.Equal(docSmall.TextContent(docSmall.root).Len(), 95)
+	let over = XmlLimits.New(128, 256, n - 1)
+	ExpectXmlErr(t, ParseWith(small, over), .LimitExceeded, "maxBytes exact+1 fail")
+	var rr = XmlReader.NewWith(small, over)
+	ExpectXmlErr(t, rr.Next(), .LimitExceeded, "reader maxBytes boundary")
+	ExpectXmlErr(t, ParseWith("<r/>", XmlLimits.New(10, 10, 0)), .LimitExceeded, "maxBytes=0 rejects any input")
+
+	// Invalid limits are rejected before parsing.
+	ExpectXmlErr(t, ParseWith("<a/>", XmlLimits.New(-1, 4, 100)), .InvalidLimits, "negative maxDepth")
+	ExpectXmlErr(t, ParseWith("<a/>", XmlLimits.New(4, -1, 100)), .InvalidLimits, "negative maxAttributes")
+	ExpectXmlErr(t, ParseWith("<a/>", XmlLimits.New(4, 4, -1)), .InvalidLimits, "negative maxBytes")
+	var badR = XmlReader.NewWith("<a/>", XmlLimits.New(-1, 4, 100))
+	ExpectXmlErr(t, badR.Next(), .InvalidLimits, "reader invalid limits")
+}
+
+@Test
+fun TestAdversarialHugeAndMalformedAttributes(t: ^testing.Test) {
+	// Valid large attribute value (128 KiB) round-trips exactly.
+	let big = "x".Repeat(131072)
+	let src = "<r big=\"" + big + "\"/>"
+	let doc = MustParseXml(t, src)
+	let val = doc.GetAttributeOr(doc.root, "big", "")
+	t.Equal(val.Len(), 131072, "128KiB attribute value length")
+	t.Assert(val.StartsWith("xxxxxxxx"), "huge attr prefix")
+	let out = ExpectXmlOk(t, doc.ToXml(), "huge attr ToXml")
+	let doc2 = MustParseXml(t, out)
+	t.Equal(doc2.GetAttributeOr(doc2.root, "big", "").Len(), 131072, "huge attr roundtrip length")
+
+	// Same input with a small maxBytes budget is rejected before allocation.
+	ExpectXmlErr(t, ParseWith(src, XmlLimits.New(128, 8, 4096)), .LimitExceeded, "huge attr maxBytes")
+
+	// Truncated huge attribute (missing closing quote) fails cleanly with UnexpectedEof.
+	let truncated = "<r big=\"" + "x".Repeat(100000)
+	ExpectXmlErr(t, Parse(truncated), .UnexpectedEof, "truncated huge attr")
+
+	// Huge attribute containing a raw `<` deep inside reports InvalidAttribute with a short message.
+	let rawLt = "<r big=\"" + "x".Repeat(50000) + "<" + "x".Repeat(25000) + "\"/>"
+	match Parse(rawLt) {
+		.Ok(_) => t.Fail("raw < in huge attr should fail")
+		.Err(e) => {
+			t.Equal(e.kind, XmlErrorKind.InvalidAttribute)
+			t.Assert(e.message.Len() < 300, "error message stays concise")
+			t.Assert(e.ToString().StartsWith("xml: "), "huge attr error prefix")
+		}
+	}
+
+	// Huge attribute with an unknown entity also fails with UnsupportedEntity.
+	let entAttr = "<r big=\"" + "x".Repeat(1000) + "&evil;" + "y".Repeat(1000) + "\"/>"
+	ExpectXmlErr(t, Parse(entAttr), .UnsupportedEntity, "entity in huge attr")
+}

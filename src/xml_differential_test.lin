@@ -1,0 +1,178 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// Naive per-byte reference escapers used only to differentially verify the fast slice-based
+// escaping paths in `xml` over deterministic pseudo-random inputs.
+fun NaiveEscapeTextRef(s: String) -> String {
+	let sb = StringBuilder.New()
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b == b'&' {
+			sb.Append("&amp;")
+		} else if b == b'<' {
+			sb.Append("&lt;")
+		} else if b == b'>' {
+			sb.Append("&gt;")
+		} else if b == b'\r' {
+			sb.Append("&#13;")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun NaiveEscapeAttrRef(s: String) -> String {
+	let sb = StringBuilder.New()
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b == b'&' {
+			sb.Append("&amp;")
+		} else if b == b'<' {
+			sb.Append("&lt;")
+		} else if b == b'>' {
+			sb.Append("&gt;")
+		} else if b == b'"' {
+			sb.Append("&quot;")
+		} else if b == b'\'' {
+			sb.Append("&apos;")
+		} else if b == b'\t' {
+			sb.Append("&#9;")
+		} else if b == b'\n' {
+			sb.Append("&#10;")
+		} else if b == b'\r' {
+			sb.Append("&#13;")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun SeedXmlString(seed: U64, targetBytes: I64) -> String {
+	var rng = XmlTestRng.New(seed)
+	let pool: Slice[String] = ["a", "Z", "0", " ", "<", ">", "&", "\"", "'", "\t", "\n", "\r", "中", "é", "😀", "]]>", "--", "?>", "text"]
+	let sb = StringBuilder.New()
+	var guard: I64 = 0
+	for sb.Len() < targetBytes && guard < 400 {
+		sb.Append(pool[rng.Mod(19 as U64) as I64])
+		guard += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestDiffEscapeFastVsNaive(t: ^testing.Test) {
+	var k: I64 = 0
+	for k < 300 {
+		let s = SeedXmlString(0xE5C4 as U64 + k as U64, 4 + k * 13 % 96)
+		let fastT = ExpectXmlOk(t, EscapeText(s), "EscapeText case " + k.ToString())
+		let naiveT = NaiveEscapeTextRef(s)
+		t.Equal(fastT, naiveT, "EscapeText fast/naive mismatch case " + k.ToString())
+		let fastA = ExpectXmlOk(t, EscapeAttributeValue(s), "EscapeAttributeValue case " + k.ToString())
+		let naiveA = NaiveEscapeAttrRef(s)
+		t.Equal(fastA, naiveA, "EscapeAttributeValue fast/naive mismatch case " + k.ToString())
+		k += 1
+	}
+}
+
+fun GenXmlElement(sb: StringBuilder, var rng: XmlTestRng, depth: I64) {
+	let names: Slice[String] = ["item", "node", "a", "x-y", "ns:tag"]
+	let attrNames: Slice[String] = ["id", "k", "v", "x-a", "ns:q"]
+	let textPool: Slice[String] = ["hello", "a < b & c > d", "你好", "line1\nline2", "tab\there", "quote \" and '", "emoji 😀", "amp &amp; kept", "--"]
+	let name = names[rng.Mod(5 as U64) as I64]
+	sb.Append("<")
+	sb.Append(name)
+	let attrCount = rng.Mod(4 as U64) as I64
+	var a: I64 = 0
+	for a < attrCount {
+		let an = attrNames[a]
+		let av = textPool[rng.Mod(9 as U64) as I64]
+		sb.Append(" ")
+		sb.Append(an)
+		sb.Append("=\"")
+		sb.Append(NaiveEscapeAttrRef(av))
+		sb.Append("\"")
+		a += 1
+	}
+	let leaf = depth >= 3 || rng.Mod(4 as U64) == 0 as U64
+	if leaf {
+		sb.Append("/>")
+		return
+	}
+	sb.Append(">")
+	let childCount = rng.Mod(4 as U64) as I64
+	var c: I64 = 0
+	for c < childCount {
+		let kind = rng.Mod(6 as U64) as I64
+		if kind == 0 {
+			sb.Append(NaiveEscapeTextRef(textPool[rng.Mod(9 as U64) as I64]))
+		} else if kind == 1 {
+			sb.Append("<!--c")
+			sb.AppendI64(c)
+			sb.Append("-->")
+		} else if kind == 2 {
+			sb.Append("<![CDATA[raw <&> ")
+			sb.AppendI64(c)
+			sb.Append("]]>")
+		} else if kind == 3 {
+			GenXmlElement(sb, var rng, depth + 1)
+		} else if kind == 4 {
+			sb.Append("<?pi d")
+			sb.AppendI64(c)
+			sb.Append("?>")
+		} else {
+			sb.Append(NaiveEscapeTextRef("v & < 你好 " + c.ToString()))
+		}
+		c += 1
+	}
+	sb.Append("</")
+	sb.Append(name)
+	sb.Append(">")
+}
+
+fun GenXmlDoc(seed: U64) -> String {
+	var rng = XmlTestRng.New(seed)
+	let sb = StringBuilder.New()
+	let declKind = rng.Mod(3 as U64) as I64
+	if declKind == 0 {
+		sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+	} else if declKind == 1 {
+		sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+	}
+	if rng.Mod(2 as U64) == 0 as U64 {
+		sb.Append("<!--prolog-->")
+	}
+	GenXmlElement(sb, var rng, 0)
+	if rng.Mod(2 as U64) == 0 as U64 {
+		sb.Append("<?tail ok?>")
+	}
+	sb.Build()
+}
+
+@Test
+fun TestDiffReaderDomWriterConsistency(t: ^testing.Test) {
+	var k: I64 = 0
+	for k < 120 {
+		let src = GenXmlDoc(0xD1FF0000 as U64 + k as U64)
+		let doc = MustParseXml(t, src)
+		let events = ExpectXmlOk(t, ReadEvents(src), "events case " + k.ToString())
+		let esig = EventsSignature(events)
+		let dsig = DocSignature(doc)
+		t.Equal(esig, dsig, "reader/DOM signature mismatch case " + k.ToString())
+		// Canonical write -> read -> write must be structurally stable and idempotent.
+		let xml1 = ExpectXmlOk(t, doc.ToXml(), "ToXml case " + k.ToString())
+		let doc2 = MustParseXml(t, xml1)
+		t.Equal(DocSignature(doc2), dsig, "DOM write/reparse mismatch case " + k.ToString())
+		let xml2 = ExpectXmlOk(t, doc2.ToXml(), "ToXml second case " + k.ToString())
+		t.Equal(xml2, xml1, "writer not canonical/idempotent case " + k.ToString())
+		k += 1
+	}
+}

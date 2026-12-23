@@ -1,0 +1,220 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct XmlTestRng {
+	state: U64
+}
+
+def XmlTestRng {
+	fun New(seed: U64) -> XmlTestRng {
+		XmlTestRng{ state: seed ^ 0x9E3779B97F4A7C15 as U64 }
+	}
+
+	fun Next(var self) -> U64 {
+		var x = self.state
+		if x == 0 as U64 {
+			x = 0x9E3779B97F4A7C15 as U64
+		}
+		x = x ^ x << 13 as U64
+		x = x ^ x >> 7 as U64
+		x = x ^ x << 17 as U64
+		self.state = x
+		x
+	}
+
+	fun Mod(var self, m: U64) -> U64 {
+		self.Next() % m
+	}
+}
+
+fun MustParseXml(t: ^testing.Test, input: String) -> XmlDoc {
+	match Parse(input) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("xml parse failed: " + e.ToString())
+			XmlDoc.New()
+		}
+	}
+}
+
+fun ExpectXmlErr[T](t: ^testing.Test, r: T ! XmlError, kind: XmlErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Error(label + ": expected " + kind.ToString() + " but got Ok")
+		.Err(e) => t.Equal(e.kind, kind, label + " (got " + e.ToString() + ")")
+	}
+}
+
+fun ExpectXmlOk[T](t: ^testing.Test, r: T ! XmlError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": expected Ok but got " + e.ToString())
+			panic "ExpectXmlOk failed"
+		}
+	}
+}
+
+fun XmlMustToString(t: ^testing.Test, v: I64) -> String {
+	v.ToString()
+}
+
+fun NestXml(depth: I64, includeText: Bool) -> String {
+	let sb = StringBuilder.WithCapacity(depth * 8 + 16)
+	var i: I64 = 0
+	for i < depth {
+		sb.Append("<d>")
+		i += 1
+	}
+	if includeText {
+		sb.Append("v")
+	}
+	i = 0
+	for i < depth {
+		sb.Append("</d>")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun DocSignature(doc: XmlDoc) -> String {
+	let sb = StringBuilder.New()
+	if doc.hasDecl {
+		sb.Append("D(")
+		sb.Append(doc.version)
+		sb.Append("|")
+		sb.Append(doc.encoding)
+		sb.Append("|")
+		sb.Append(doc.standalone)
+		sb.Append(")")
+	}
+	let counter: List[I64] = [0 as I64]
+	let maxVisits = doc.NodeCount() * 4 + 32
+	AppendNodeSignature(doc, DOC_NODE, sb, counter, maxVisits)
+	sb.Build()
+}
+
+fun AppendNodeSignature(doc: XmlDoc, idx: I32, sb: StringBuilder, counter: List[I64], maxVisits: I64) {
+	if counter[0] >= maxVisits { return }
+	counter.Set(0, counter[0] + 1)
+	let node = match doc.NodeAt(idx) {
+		.Some(v) => v
+		.None => return
+	}
+	match node.kind {
+		.Document => {
+			let children = doc.ChildNodes(idx)
+			var i = 0
+			for i < children.Len() {
+				AppendNodeSignature(doc, children[i], sb, counter, maxVisits)
+				i += 1
+			}
+		}
+		.Element => {
+			sb.Append("S(")
+			sb.Append(node.name)
+			let attrs = doc.Attributes(idx)
+			var i = 0
+			for i < attrs.Len() {
+				sb.Append(";")
+				sb.Append(attrs[i].name)
+				sb.Append("=")
+				sb.Append(attrs[i].value)
+				i += 1
+			}
+			sb.Append(")")
+			let children = doc.ChildNodes(idx)
+			i = 0
+			for i < children.Len() {
+				AppendNodeSignature(doc, children[i], sb, counter, maxVisits)
+				i += 1
+			}
+			sb.Append("E(")
+			sb.Append(node.name)
+			sb.Append(")")
+		}
+		.Text => {
+			sb.Append("T(")
+			sb.Append(node.value)
+			sb.Append(")")
+		}
+		.Cdata => {
+			sb.Append("C(")
+			sb.Append(node.value)
+			sb.Append(")")
+		}
+		.Comment => {
+			sb.Append("M(")
+			sb.Append(node.value)
+			sb.Append(")")
+		}
+		.ProcessingInstruction => {
+			sb.Append("P(")
+			sb.Append(node.name)
+			sb.Append("|")
+			sb.Append(node.value)
+			sb.Append(")")
+		}
+	}
+}
+
+fun EventsSignature(events: List[XmlEvent]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < events.Len() {
+		match events[i] {
+			.XmlDecl{ version: v; encoding: en; standalone: st } => {
+				sb.Append("D(")
+				sb.Append(v)
+				sb.Append("|")
+				sb.Append(en)
+				sb.Append("|")
+				sb.Append(st)
+				sb.Append(")")
+			}
+			.StartElement{ name: n; attributes: attrs } => {
+				sb.Append("S(")
+				sb.Append(n)
+				var j = 0
+				for j < attrs.Len() {
+					sb.Append(";")
+					sb.Append(attrs[j].name)
+					sb.Append("=")
+					sb.Append(attrs[j].value)
+					j += 1
+				}
+				sb.Append(")")
+			}
+			.EndElement(n) => {
+				sb.Append("E(")
+				sb.Append(n)
+				sb.Append(")")
+			}
+			.Text(t) => {
+				sb.Append("T(")
+				sb.Append(t)
+				sb.Append(")")
+			}
+			.Cdata(t) => {
+				sb.Append("C(")
+				sb.Append(t)
+				sb.Append(")")
+			}
+			.Comment(t) => {
+				sb.Append("M(")
+				sb.Append(t)
+				sb.Append(")")
+			}
+			.ProcessingInstruction{ target: tg; data: d } => {
+				sb.Append("P(")
+				sb.Append(tg)
+				sb.Append("|")
+				sb.Append(d)
+				sb.Append(")")
+			}
+			.Eof => {}
+		}
+		i += 1
+	}
+	sb.Build()
+}
