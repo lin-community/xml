@@ -1,0 +1,155 @@
+//! Streaming `std.io` wrappers for `xml`.
+//!
+//! Reads bounded UTF-8 XML input incrementally from any `std.io.Reader` and writes
+//! escaped XML 1.0 tokens directly to any `std.io.Writer` with zero whole-doc buffering
+//! on the write path.
+
+import std.io
+
+const DEFAULT_STREAM_MAX_BYTES: I64 = 16_777_216
+
+/// Streaming XML reader backed by `std.io.Reader` with explicit byte and XML limits.
+pub struct XmlStreamReader[R] {
+	inner: R
+	limits: XmlLimits
+	maxBytes: I64
+	reader: ?XmlReader
+	loaded: Bool
+}
+
+def[R] XmlStreamReader[R] where R: io.Reader {
+	/// Creates a streaming reader bounded by `maxBytes` and `limits`.
+	pub fun New(inner: R, limits: XmlLimits, maxBytes: I64) -> XmlStreamReader[R] ! XmlError {
+		let cap = if maxBytes <= 0 { DEFAULT_STREAM_MAX_BYTES } else { maxBytes }
+		if cap > 268_435_456 {
+			return .Err(XmlError.New(.LimitExceeded, "xml stream: maxBytes exceeds 256 MiB"))
+		}
+		.Ok(XmlStreamReader[R]{
+			inner: inner
+			limits: limits
+			maxBytes: cap
+			reader: .None
+			loaded: false
+		})
+	}
+
+	/// Reads the next XML pull event from the underlying stream.
+	pub fun NextEvent(var self) -> ?XmlEvent ! XmlError {
+		if !self.loaded {
+			let data: List[U8] = []
+			let chunk = List[U8].WithCapacity(8192)
+			for true {
+				chunk.Clear()
+				let n = match self.inner.Read(chunk, 8192) {
+					.Ok(v) => v
+					.Err(e) => {
+						if e.kind == .Interrupted { continue }
+						return .Err(XmlError.New(.InvalidSyntax, "xml stream read failed: " + e.ToString()))
+					}
+				}
+				if n == 0 { break }
+				if data.Len() + n > self.maxBytes {
+					return .Err(XmlError.New(.LimitExceeded, "xml stream exceeds maxBytes limit"))
+				}
+				data.AppendSlice(chunk.AsSlice()[0..n])
+			}
+			let text = String.FromBytes(data.AsSlice())
+			var lim = self.limits
+			lim.maxBytes = self.maxBytes
+			self.reader = .Some(XmlReader.NewWith(text, lim))
+			self.loaded = true
+		}
+		var r = match self.reader {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		let ev = try r.Next()
+		self.reader = .Some(r)
+		match ev {
+			.Eof => .Ok(.None)
+			other => .Ok(.Some(other))
+		}
+	}
+}
+
+/// Streaming XML 1.0 writer emitting escaped elements directly to any `std.io.Writer`.
+pub struct XmlStreamWriter[W] {
+	inner: W
+	stack: List[String]
+	maxDepth: I64
+}
+
+def[W] XmlStreamWriter[W] where W: io.Writer {
+	/// Creates a streaming XML writer with element-depth limit `maxDepth`.
+	pub fun New(inner: W, maxDepth: I64) -> XmlStreamWriter[W] {
+		let d = if maxDepth <= 0 { 128 } else { maxDepth }
+		XmlStreamWriter[W]{ inner: inner; stack: []; maxDepth: d }
+	}
+
+	fun Emit(var self, s: String) -> Unit ! XmlError {
+		let bytes = s.Bytes()
+		var off: I64 = 0
+		for off < bytes.Len() {
+			let n = match self.inner.Write(bytes[off..bytes.Len()]) {
+				.Ok(v) => v
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					return .Err(XmlError.New(.InvalidSyntax, "xml stream write failed: " + e.ToString()))
+				}
+			}
+			if n <= 0 {
+				return .Err(XmlError.New(.InvalidSyntax, "xml stream short write"))
+			}
+			off += n
+		}
+		.Ok(.())
+	}
+
+	/// Writes an opening element tag with escaped attributes.
+	pub fun StartElement(var self, name: String, attrs: List[XmlAttribute]) -> Unit ! XmlError {
+		if self.stack.Len() >= self.maxDepth {
+			return .Err(XmlError.New(.LimitExceeded, "xml stream max depth exceeded"))
+		}
+		var sb = StringBuilder.New()
+		sb.Append("<")
+		sb.Append(name)
+		for a in attrs {
+			sb.Append(" ")
+			sb.Append(a.name)
+			sb.Append("=\"")
+			AppendEscapedAttribute(var sb, a.value)
+			sb.Append("\"")
+		}
+		sb.Append(">")
+		try self.Emit(sb.Build())
+		self.stack.Push(name)
+		.Ok(.())
+	}
+
+	/// Writes escaped character data.
+	pub fun Text(var self, text: String) -> Unit ! XmlError {
+		var sb = StringBuilder.New()
+		AppendEscapedText(var sb, text)
+		self.Emit(sb.Build())
+	}
+
+	/// Closes the most recently opened element tag.
+	pub fun EndElement(var self) -> Unit ! XmlError {
+		if self.stack.Len() == 0 {
+			return .Err(XmlError.New(.MismatchedTag, "xml stream: no open element to close"))
+		}
+		let name = match self.stack.Pop() {
+			.Some(v) => v
+			.None => return .Err(XmlError.New(.MismatchedTag, "xml stream: no open element to close"))
+		}
+		self.Emit("</" + name + ">")
+	}
+
+	/// Returns the underlying writer after verifying all open tags are closed.
+	pub fun Finish(self) -> W ! XmlError {
+		if self.stack.Len() > 0 {
+			return .Err(XmlError.New(.UnexpectedEof, "xml stream: unclosed elements remain"))
+		}
+		.Ok(self.inner)
+	}
+}

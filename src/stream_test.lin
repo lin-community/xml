@@ -1,0 +1,87 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+
+struct MemReader {
+	data: List[U8]
+	pos: I64
+	chunk: I64
+}
+
+def MemReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		let rem = self.data.Len() - self.pos
+		if rem <= 0 { return .Ok(0) }
+		var take = max
+		if self.chunk < take {
+			take = self.chunk
+		}
+		if rem < take {
+			take = rem
+		}
+		buf.AppendSlice(self.data.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+struct MemWriter {
+	data: List[U8]
+}
+
+def MemWriter: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		self.data.AppendSlice(data)
+		.Ok(data.Len())
+	}
+}
+
+@Test
+fun TestXmlStreamWriterAndReaderRoundTrip(t: ^testing.Test) {
+	var sw = XmlStreamWriter[MemWriter].New(MemWriter{ data: [] }, 16)
+	t.Assert(sw.StartElement("root", [Attr("k", "a&b\"c")]).IsOk(), "start root")
+	t.Assert(sw.Text("hello <xml> & world").IsOk(), "text")
+	t.Assert(sw.EndElement().IsOk(), "end root")
+	let out = match sw.Finish() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("finish failed: " + e.ToString())
+			return
+		}
+	}
+	let raw = String.FromBytes(out.data.AsSlice())
+	t.Assert(raw.Contains("k=\"a&amp;b&quot;c\""), "attr must be escaped")
+	t.Assert(raw.Contains("hello &lt;xml&gt; &amp; world"), "text must be escaped")
+
+	var sr = match XmlStreamReader[MemReader].New(MemReader{ data: out.data; pos: 0; chunk: 5 }, XmlLimits{}, 4096) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("reader new failed: " + e.ToString())
+			return
+		}
+	}
+	var events = 0
+	for true {
+		match sr.NextEvent() {
+			.Ok(.Some(_)) => events += 1
+			.Ok(.None) => break
+			.Err(e) => {
+				t.Fail("stream read failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(events, 3)
+
+	// Reject DTD/bomb over stream reader maxBytes.
+	var tiny = match XmlStreamReader[MemReader].New(MemReader{ data: out.data; pos: 0; chunk: 4 }, XmlLimits{}, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("tiny reader init: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(tiny.NextEvent().IsErr(), "stream exceeding maxBytes must fail")
+}

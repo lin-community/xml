@@ -1,0 +1,125 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Flat-arena XML Document Object Model indexed by `I32` node and attribute indices.
+- `pub const NO_NODE: I32` — Sentinel node index for "none".
+- `pub const NO_ATTR: I32` — Sentinel attribute index for "none".
+- `pub const DOC_NODE: I32` — Index of the synthetic document root node (always `0`).
+- `pub enum XmlNodeKind { Document Element Text Cdata Comment ProcessingInstruction }` — Kind of an arena node.
+- `pub struct XmlNode { pub kind: XmlNodeKind pub name: String pub value: String pub parent: I32 pub firstAttr: I32 pub attrCount: I32 pub firstChild: I32 pub lastChild: I32 pub nextSibling: I32 }` — Flat arena node. Tree links are integer indices into `XmlDoc.nodes` / `XmlDoc.attributes`.
+- `pub struct XmlAttrEntry { pub name: String pub value: String pub next: I32 }` — Flat arena attribute entry, linked by `next` per owning element.
+- `pub struct XmlDoc { pub nodes: List[XmlNode] pub attributes: List[XmlAttrEntry] pub root: I32 pub version: String pub encoding: String pub standalone: String pub hasDecl: Bool pub limits: XmlLimits }` — Parsed XML document stored in flat arena arrays.
+- `pub fun XmlDoc.New() -> XmlDoc` — Creates an empty document with default limits (no root element yet).
+- `pub fun XmlDoc.NewWith(limits: XmlLimits) -> XmlDoc` — Creates an empty document with explicit limits (no root element yet).
+- `pub fun XmlDoc.Parse(input: String) -> Result[XmlDoc,XmlError]` — Parses a complete XML document with default limits into a flat-arena DOM.
+- `pub fun XmlDoc.ParseWith(input: String, limits: XmlLimits) -> Result[XmlDoc,XmlError]` — Parses a complete XML document with explicit limits into a flat-arena DOM.
+- `pub fun XmlDoc.RootIndex(self) -> I32` — Returns the root element node index, or `NO_NODE` for an empty document.
+- `pub fun XmlDoc.NodeCount(self) -> I64` — Returns the total number of arena nodes (including the synthetic document node at index `0`).
+- `pub fun XmlDoc.NodeAt(self, idx: I32) -> Option[XmlNode]` — Returns a copy of node `idx`, or `.None` when the index is out of range.
+- `pub fun XmlDoc.AttributeCount(self, nodeIdx: I32) -> I64` — Returns the number of attributes recorded on `nodeIdx`.
+- `pub fun XmlDoc.Attributes(self, nodeIdx: I32) -> List[XmlAttribute]` — Materializes the attributes of `nodeIdx` in document order.
+- `pub fun XmlDoc.GetAttribute(self, nodeIdx: I32, name: String) -> Option[String]` — Returns the value of attribute `name` on `nodeIdx`, or `.None` when absent.
+- `pub fun XmlDoc.GetAttributeOr(self, nodeIdx: I32, name: String, fallback: String) -> String` — Returns the value of attribute `name` on `nodeIdx`, or `fallback` when absent.
+- `pub fun XmlDoc.ChildNodes(self, parentIdx: I32) -> List[I32]` — Materializes direct child node indices of `parentIdx` in document order.
+- `pub fun XmlDoc.ChildElements(self, parentIdx: I32) -> List[I32]` — Materializes direct child element node indices of `parentIdx`.
+- `pub fun XmlDoc.TextContent(self, nodeIdx: I32) -> String` — Concatenates all descendant text and CDATA content of `nodeIdx` in document order.
+- `pub fun XmlDoc.FindChild(self, parentIdx: I32, name: String) -> Option[I32]` — Finds the first direct child element named `name`, or `.None`.
+- `pub fun XmlDoc.FindChildren(self, parentIdx: I32, name: String) -> List[I32]` — Finds all direct child elements named `name`.
+- `pub fun XmlDoc.ToXml(self) -> Result[String,XmlError]` — Serializes this document (including declaration/comments/PIs) back to strict XML.
+- `pub enum XmlErrorKind { InvalidSyntax UnexpectedEof MismatchedTag DuplicateAttribute InvalidAttribute InvalidName InvalidCharacter InvalidUtf8 UnsupportedEntity UnsupportedEncoding LimitExceeded InvalidLimits }` — Classification of XML parsing, validation, and serialization failures.
+- `pub fun XmlErrorKind.ToString(self) -> String` — Returns the canonical lowercase description of this error kind.
+- `pub struct XmlError { pub kind: XmlErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+- `pub fun XmlError.New(kind: XmlErrorKind, message: String) -> XmlError` — Creates a new error with `kind` and `message`.
+- `pub fun XmlError.InvalidSyntax(message: String) -> XmlError` — Creates an `.InvalidSyntax` error.
+- `pub fun XmlError.UnexpectedEof(message: String) -> XmlError` — Creates an `.UnexpectedEof` error.
+- `pub fun XmlError.MismatchedTag(message: String) -> XmlError` — Creates a `.MismatchedTag` error.
+- `pub fun XmlError.DuplicateAttribute(message: String) -> XmlError` — Creates a `.DuplicateAttribute` error.
+- `pub fun XmlError.InvalidAttribute(message: String) -> XmlError` — Creates an `.InvalidAttribute` error.
+- `pub fun XmlError.InvalidName(message: String) -> XmlError` — Creates an `.InvalidName` error.
+- `pub fun XmlError.InvalidCharacter(message: String) -> XmlError` — Creates an `.InvalidCharacter` error.
+- `pub fun XmlError.InvalidUtf8(message: String) -> XmlError` — Creates an `.InvalidUtf8` error.
+- `pub fun XmlError.UnsupportedEntity(message: String) -> XmlError` — Creates an `.UnsupportedEntity` error.
+- `pub fun XmlError.UnsupportedEncoding(message: String) -> XmlError` — Creates an `.UnsupportedEncoding` error.
+- `pub fun XmlError.LimitExceeded(message: String) -> XmlError` — Creates a `.LimitExceeded` error.
+- `pub fun XmlError.InvalidLimits(message: String) -> XmlError` — Creates an `.InvalidLimits` error.
+- `pub fun XmlError.Kind(self) -> XmlErrorKind` — Returns the structured error kind.
+- `pub fun XmlError.ToString(self) -> String` — Formats this error as `"xml: <kind>: <message>"`.
+- `pub const DEFAULT_MAX_DEPTH: I64` — Default maximum element nesting depth (`128`).
+- `pub const DEFAULT_MAX_ATTRIBUTES: I64` — Default maximum number of attributes on a single element (`256`).
+- `pub const DEFAULT_MAX_BYTES: I64` — Default maximum input size in bytes (`32 MiB`).
+- `pub struct XmlLimits { pub maxDepth: I64 pub maxAttributes: I64 pub maxBytes: I64 }` — Resource limits enforced by `XmlReader`, `XmlDoc.Parse*`, and `XmlWriter`.
+- `pub fun XmlLimits.Default() -> XmlLimits` — Returns the default limits: `maxDepth = 128`, `maxAttributes = 256`, `maxBytes = 32 MiB`.
+- `pub fun XmlLimits.New(maxDepth: I64, maxAttributes: I64, maxBytes: I64) -> XmlLimits` — Creates custom limits. All values must be non-negative.
+- `pub fun XmlLimits.IsValid(self) -> Bool` — Returns `true` when every limit is non-negative.
+- `pub enum XmlEvent { XmlDecl(String, String, String) StartElement(String, List[XmlAttribute]) EndElement(String) Text(String) Cdata(String) Comment(String) ProcessingInstruction(String, String) Eof }` — A pull-parser event emitted by `XmlReader.Next`.
+- `pub struct XmlDeclInfo { pub present: Bool pub version: String pub encoding: String pub standalone: String }` — The canonical event list for a document's XML declaration, if present.
+- `pub struct XmlReader { /* private fields */ }` — Pull-based XML 1.0 reader over an in-memory UTF-8 `String`.
+- `pub fun XmlReader.New(input: String) -> XmlReader` — Creates a reader with default `XmlLimits`.
+- `pub fun XmlReader.NewWith(input: String, limits: XmlLimits) -> XmlReader` — Creates a reader with explicit resource limits.
+- `pub fun XmlReader.Limits(self) -> XmlLimits` — Returns the active resource limits.
+- `pub fun XmlReader.Depth(self) -> I64` — Returns the current open-element depth.
+- `pub fun XmlReader.Position(self) -> I64` — Returns the current byte offset into the input.
+- `pub fun XmlReader.Declaration(self) -> XmlDeclInfo` — Parses an optional XML declaration only when it appears at the absolute start.
+- `pub fun XmlReader.Next(var self) -> Result[XmlEvent,XmlError]` — Returns the next pull event, or a fatal structured error (sticky for the reader).
+- `pub fun ReadEvents(input: String) -> Result[List[XmlEvent],XmlError]` — Reads all events from `input` using default limits.
+- `pub fun ReadEventsWith(input: String, limits: XmlLimits) -> Result[List[XmlEvent],XmlError]` — Reads all events from `input` using explicit limits.
+- `pub fun IsXmlChar(cp: U32) -> Bool` — Returns `true` when `cp` is a legal XML 1.0 `Char` production scalar value.
+- `pub fun IsNameStart(cp: U32) -> Bool` — Returns `true` when `cp` is an XML 1.0 `NameStartChar`.
+- `pub fun IsNameChar(cp: U32) -> Bool` — Returns `true` when `cp` is an XML 1.0 `NameChar`.
+- `pub fun IsXmlSpace(b: U8) -> Bool` — Returns `true` for XML 1.0 whitespace bytes (`#x20`, `#x9`, `#xA`, `#xD`).
+- `pub fun ValidateXmlBytes(bytes: Slice[U8]) -> Result[Unit,XmlError]` — Validates that `bytes` is strict UTF-8 containing only legal XML 1.0 characters.
+- `pub fun ValidateXmlValue(s: String) -> Result[Unit,XmlError]` — Validates that a `String` is strict UTF-8 containing only legal XML 1.0 characters.
+- `pub fun ScanName(bytes: Slice[U8], start: I64) -> I64` — Scans an XML Name starting at `start`; returns the end byte index, or `start` when invalid.
+- `pub fun ValidateName(name: String) -> Result[Unit,XmlError]` — Validates a non-empty XML 1.0 `Name`.
+- `pub fun LabelName(name: String) -> String` — Returns a short, safe diagnostic label for a (possibly hostile) element or attribute name.
+- `pub fun MatchesLiteral(bytes: Slice[U8], pos: I64, literal: String) -> Bool` — Returns `true` when `bytes` at `pos` starts with the literal ASCII/UTF-8 `literal`.
+- `pub fun AsciiLowerByte(b: U8) -> U8` — Lowercases an ASCII byte; other bytes are returned unchanged.
+- `pub fun AsciiEqualIgnoreCase(a: String, b: String) -> Bool` — ASCII case-insensitive equality.
+- `pub fun IsEncName(s: String) -> Bool` — Returns `true` when `s` is a legal XML `EncName`.
+- `pub fun AppendCodepoint(var sb: StringBuilder, cp: U32)` — Appends the UTF-8 encoding of a legal XML scalar value to `sb`.
+- `pub struct XmlStreamReader[R] { /* private fields */ }` — Streaming XML reader backed by `std.io.Reader` with explicit byte and XML limits.
+- `pub fun XmlStreamReader.New(inner: R, limits: XmlLimits, maxBytes: I64) -> Result[XmlStreamReader[R],XmlError]` — Creates a streaming reader bounded by `maxBytes` and `limits`.
+- `pub fun XmlStreamReader.NextEvent(var self) -> Result[Option[XmlEvent],XmlError]` — Reads the next XML pull event from the underlying stream.
+- `pub struct XmlStreamWriter[W] { /* private fields */ }` — Streaming XML 1.0 writer emitting escaped elements directly to any `std.io.Writer`.
+- `pub fun XmlStreamWriter.New(inner: W, maxDepth: I64) -> XmlStreamWriter[W]` — Creates a streaming XML writer with element-depth limit `maxDepth`.
+- `pub fun XmlStreamWriter.StartElement(var self, name: String, attrs: List[XmlAttribute]) -> Result[Unit,XmlError]` — Writes an opening element tag with escaped attributes.
+- `pub fun XmlStreamWriter.Text(var self, text: String) -> Result[Unit,XmlError]` — Writes escaped character data.
+- `pub fun XmlStreamWriter.EndElement(var self) -> Result[Unit,XmlError]` — Closes the most recently opened element tag.
+- `pub fun XmlStreamWriter.Finish(self) -> Result[W,XmlError]` — Returns the underlying writer after verifying all open tags are closed.
+- `pub struct XmlAttribute { pub name: String pub value: String }` — A decoded XML attribute name/value pair.
+- `pub fun Attr(name: String, value: String) -> XmlAttribute` — Convenience constructor for an `XmlAttribute`.
+- `pub fun EscapeText(s: String) -> Result[String,XmlError]` — Escapes `s` for XML element text (strictly validates UTF-8 and XML 1.0 characters first).
+- `pub fun EscapeAttributeValue(s: String) -> Result[String,XmlError]` — Escapes `s` for a double-quoted XML attribute value (including tab/LF/CR as numeric refs).
+- `pub struct XmlWriter { /* private fields */ }` — Streaming XML 1.0 writer with strict escaping, Name validation, and resource budgets.
+- `pub fun XmlWriter.New() -> XmlWriter` — Creates a writer with default `XmlLimits`.
+- `pub fun XmlWriter.NewWith(limits: XmlLimits) -> XmlWriter` — Creates a writer with explicit resource limits.
+- `pub fun XmlWriter.WriteXmlDecl(var self) -> Result[Unit,XmlError]` — Writes a canonical `<?xml version="1.0" encoding="UTF-8"?>` declaration.
+- `pub fun XmlWriter.WriteDeclaration(var self, version: String, encoding: String, standalone: String) -> Result[Unit,XmlError]` — Writes an XML declaration. Must be called before any other writer output.
+- `pub fun XmlWriter.StartElement(var self, name: String, attrs: List[XmlAttribute]) -> Result[Unit,XmlError]` — Writes a start tag with attributes; children and `EndElement` must follow.
+- `pub fun XmlWriter.StartElementNoAttrs(var self, name: String) -> Result[Unit,XmlError]` — Writes a start tag without attributes.
+- `pub fun XmlWriter.EmptyElement(var self, name: String, attrs: List[XmlAttribute]) -> Result[Unit,XmlError]` — Writes a self-closing empty element tag with attributes.
+- `pub fun XmlWriter.EmptyElementNoAttrs(var self, name: String) -> Result[Unit,XmlError]` — Writes a self-closing empty element tag without attributes.
+- `pub fun XmlWriter.EndElement(var self) -> Result[Unit,XmlError]` — Closes the currently open element.
+- `pub fun XmlWriter.EndElementNamed(var self, name: String) -> Result[Unit,XmlError]` — Closes the currently open element after checking its name matches `name`.
+- `pub fun XmlWriter.WriteText(var self, text: String) -> Result[Unit,XmlError]` — Writes escaped character data inside the current element.
+- `pub fun XmlWriter.WriteCdata(var self, text: String) -> Result[Unit,XmlError]` — Writes a CDATA section inside the current element; content must not contain `]]>`.
+- `pub fun XmlWriter.WriteComment(var self, text: String) -> Result[Unit,XmlError]` — Writes an XML comment; content must not contain `--` or end with `-`.
+- `pub fun XmlWriter.WriteProcessingInstruction(var self, target: String, data: String) -> Result[Unit,XmlError]` — Writes a processing instruction. Target `xml` (case-insensitive) is reserved.
+- `pub fun XmlWriter.Finish(self) -> Result[String,XmlError]` — Builds the final XML string after verifying the root element is fully closed.
+- `pub fun Parse(input: String) -> Result[XmlDoc,XmlError]` — Parses a complete XML document into a flat-arena DOM using default limits.
+- `pub fun ParseWith(input: String, limits: XmlLimits) -> Result[XmlDoc,XmlError]` — Parses a complete XML document into a flat-arena DOM using explicit limits.
+- `pub fun ToXml(doc: XmlDoc) -> Result[String,XmlError]` — Serializes a parsed or manually constructed DOM using default-style limits stored on the doc.
+
