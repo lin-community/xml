@@ -125,8 +125,28 @@ def XmlDoc {
 	/// Parses a complete XML document with explicit limits into a flat-arena DOM.
 	pub fun ParseWith(input: String, limits: XmlLimits) -> XmlDoc ! XmlError {
 		var reader = XmlReader.NewWith(input, limits)
-		var doc = XmlDoc.NewWith(limits)
-		let stack: List[I32] = []
+		var nodeCap = input.Len() / 48 + 4
+		if nodeCap > 16384 {
+			nodeCap = 16384
+		}
+		var attrCap = input.Len() / 64 + 4
+		if attrCap > 16384 {
+			attrCap = 16384
+		}
+		let nodes = List[XmlNode].WithCapacity(nodeCap)
+		nodes.Push(NewXmlNode(.Document, "", "", NO_NODE, NO_ATTR, 0 as I32))
+		let attributes = List[XmlAttrEntry].WithCapacity(attrCap)
+		var doc = XmlDoc{
+			nodes: nodes
+			attributes: attributes
+			root: NO_NODE
+			version: "1.0"
+			encoding: "UTF-8"
+			standalone: ""
+			hasDecl: false
+			limits: limits
+		}
+		let stack = List[I32].WithCapacity(16)
 		var done = false
 		for !done {
 			let ev = match reader.NextBuffered() {

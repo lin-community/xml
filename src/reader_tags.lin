@@ -46,17 +46,30 @@ def XmlReader {
 		let contentStart = p
 		var contentEnd = p
 		var found = false
-		for !found && p < n {
-			if bs[p] == b'-' && p + 1 < n && bs[p + 1] == b'-' {
-				if p + 2 < n && bs[p + 2] == b'>' {
-					contentEnd = p
-					p += 3
-					found = true
-				} else {
-					return .Err(self.Fail(.InvalidSyntax, "comment content must not contain '--' at byte " + p.ToString()))
+		fixed (bs) {
+			// SAFETY: bs is pinned via fixed; SkipNotDash8 uses subtraction-form `n - p >= 8`.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !found && p < n {
+					let fastEnd = SkipNotDash8(bp, p, n)
+					if fastEnd > p {
+						p = fastEnd
+						if p >= n {
+							break
+						}
+					}
+					if *(bp + p) == b'-' && n - p >= 2 && *(bp + p + 1) == b'-' {
+						if n - p >= 3 && *(bp + p + 2) == b'>' {
+							contentEnd = p
+							p += 3
+							found = true
+						} else {
+							return .Err(self.Fail(.InvalidSyntax, "comment content must not contain '--' at byte " + p.ToString()))
+						}
+					} else {
+						p += 1
+					}
 				}
-			} else {
-				p += 1
 			}
 		}
 		if !found {
@@ -76,13 +89,26 @@ def XmlReader {
 		let contentStart = p
 		var contentEnd = p
 		var found = false
-		for !found && p < n {
-			if bs[p] == b']' && p + 2 < n && bs[p + 1] == b']' && bs[p + 2] == b'>' {
-				contentEnd = p
-				p += 3
-				found = true
-			} else {
-				p += 1
+		fixed (bs) {
+			// SAFETY: bs is pinned via fixed; SkipNotRBracket8 uses subtraction-form `n - p >= 8`.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !found && p < n {
+					let fastEnd = SkipNotRBracket8(bp, p, n)
+					if fastEnd > p {
+						p = fastEnd
+						if p >= n {
+							break
+						}
+					}
+					if *(bp + p) == b']' && n - p >= 3 && *(bp + p + 1) == b']' && *(bp + p + 2) == b'>' {
+						contentEnd = p
+						p += 3
+						found = true
+					} else {
+						p += 1
+					}
+				}
 			}
 		}
 		if !found {
@@ -277,23 +303,36 @@ def XmlReader {
 				var valEnd = p
 				var simple = true
 				var valScanDone = false
-				for !valScanDone {
-					if valEnd >= n {
-						return .Err(self.Fail(.UnexpectedEof, "unterminated attribute value for \"" + LabelName(aname) + "\""))
-					}
-					let c = bs[valEnd]
-					if c == q {
-						valScanDone = true
-					} else if c == b'<' {
-						return .Err(self.Fail(
-							.InvalidAttribute,
-							"raw '<' is not allowed in attribute value at byte " + valEnd.ToString(),
-						))
-					} else if c == b'&' || c == b'\r' || c == b'\n' || c == b'\t' {
-						simple = false
-						valEnd += 1
-					} else {
-						valEnd += 1
+				fixed (bs) {
+					// SAFETY: bs is pinned via fixed; SkipAttrVal8 uses subtraction-form `n - valEnd >= 8`.
+					unsafe {
+						let bp = bs.AsPtr()
+						for !valScanDone {
+							let fastEnd = SkipAttrVal8(bp, valEnd, n, q)
+							if fastEnd > valEnd {
+								valEnd = fastEnd
+							}
+							if valEnd >= n {
+								return .Err(self.Fail(
+									.UnexpectedEof,
+									"unterminated attribute value for \"" + LabelName(aname) + "\"",
+								))
+							}
+							let c = *(bp + valEnd)
+							if c == q {
+								valScanDone = true
+							} else if c == b'<' {
+								return .Err(self.Fail(
+									.InvalidAttribute,
+									"raw '<' is not allowed in attribute value at byte " + valEnd.ToString(),
+								))
+							} else if c == b'&' || c == b'\r' || c == b'\n' || c == b'\t' {
+								simple = false
+								valEnd += 1
+							} else {
+								valEnd += 1
+							}
+						}
 					}
 				}
 				let value: String = if simple {

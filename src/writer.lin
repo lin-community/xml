@@ -5,34 +5,47 @@ fun AppendEscapedText(var sb: StringBuilder, s: String) {
 	let n = bytes.Len()
 	var segStart: I64 = 0
 	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b == b'&' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipTextEscape8 uses subtraction-form `n - i >= 8`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextEscape8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b == b'&' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&amp;")
+					segStart = i + 1
+				} else if b == b'<' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&lt;")
+					segStart = i + 1
+				} else if b == b'>' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&gt;")
+					segStart = i + 1
+				} else if b == b'\r' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&#13;")
+					segStart = i + 1
+				}
+				i += 1
 			}
-			sb.Append("&amp;")
-			segStart = i + 1
-		} else if b == b'<' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&lt;")
-			segStart = i + 1
-		} else if b == b'>' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&gt;")
-			segStart = i + 1
-		} else if b == b'\r' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&#13;")
-			segStart = i + 1
 		}
-		i += 1
 	}
 	if segStart < n {
 		sb.AppendSlice(bytes[segStart..n])
@@ -44,125 +57,249 @@ fun AppendEscapedAttribute(var sb: StringBuilder, s: String) {
 	let n = bytes.Len()
 	var segStart: I64 = 0
 	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b == b'&' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipAttrPlain8 uses subtraction-form `n - i >= 8`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipAttrPlain8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b == b'&' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&amp;")
+					segStart = i + 1
+				} else if b == b'<' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&lt;")
+					segStart = i + 1
+				} else if b == b'>' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&gt;")
+					segStart = i + 1
+				} else if b == b'"' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&quot;")
+					segStart = i + 1
+				} else if b == b'\'' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&apos;")
+					segStart = i + 1
+				} else if b == b'\t' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&#9;")
+					segStart = i + 1
+				} else if b == b'\n' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&#10;")
+					segStart = i + 1
+				} else if b == b'\r' {
+					if i > segStart {
+						sb.AppendSlice(bytes[segStart..i])
+					}
+					sb.Append("&#13;")
+					segStart = i + 1
+				}
+				i += 1
 			}
-			sb.Append("&amp;")
-			segStart = i + 1
-		} else if b == b'<' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&lt;")
-			segStart = i + 1
-		} else if b == b'>' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&gt;")
-			segStart = i + 1
-		} else if b == b'"' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&quot;")
-			segStart = i + 1
-		} else if b == b'\'' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&apos;")
-			segStart = i + 1
-		} else if b == b'\t' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&#9;")
-			segStart = i + 1
-		} else if b == b'\n' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&#10;")
-			segStart = i + 1
-		} else if b == b'\r' {
-			if i > segStart {
-				sb.AppendSlice(bytes[segStart..i])
-			}
-			sb.Append("&#13;")
-			segStart = i + 1
 		}
-		i += 1
 	}
 	if segStart < n {
 		sb.AppendSlice(bytes[segStart..n])
 	}
 }
 
+/// Single-pass XML 1.0 validation and escaped-text length measurement.
+fun ValidateAndMeasureText(s: String) -> I64 ! XmlError {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var outLen: I64 = n
+	var needSlow = false
+	var i: I64 = 0
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipTextSafePrintable8 uses subtraction-form `n - i >= 8`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextSafePrintable8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b >= 0x80 as U8 {
+					needSlow = true
+					break
+				}
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+					outLen += 4
+					i += 1
+				} else if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 {
+					i += 1
+				} else {
+					return .Err(XmlError.InvalidCharacter("character U+" + (b as U32).ToString() + " is not allowed in XML 1.0 at byte " + i.ToString()))
+				}
+			}
+		}
+	}
+	if !needSlow {
+		return .Ok(outLen)
+	}
+	match ValidateXmlBytes(bytes) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	.Ok(EscapedTextLength(s))
+}
+
+/// Single-pass XML 1.0 validation and escaped-attribute length measurement.
+fun ValidateAndMeasureAttr(s: String) -> I64 ! XmlError {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var outLen: I64 = n
+	var needSlow = false
+	var i: I64 = 0
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipAttrPlain8 uses subtraction-form `n - i >= 8`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipAttrPlain8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b >= 0x80 as U8 {
+					needSlow = true
+					break
+				}
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\n' || b == b'\r' {
+					outLen += 4
+					i += 1
+				} else if b == b'"' || b == b'\'' {
+					outLen += 5
+					i += 1
+				} else if b == b'\t' {
+					outLen += 3
+					i += 1
+				} else if b >= 0x20 as U8 {
+					i += 1
+				} else {
+					return .Err(XmlError.InvalidCharacter("character U+" + (b as U32).ToString() + " is not allowed in XML 1.0 at byte " + i.ToString()))
+				}
+			}
+		}
+	}
+	if !needSlow {
+		return .Ok(outLen)
+	}
+	match ValidateXmlBytes(bytes) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	.Ok(EscapedAttributeLength(s))
+}
+
 fun EscapedTextLength(s: String) -> I64 {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
-	var outLen: I64 = 0
-	var segStart: I64 = 0
+	var outLen: I64 = n
 	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
-			outLen += i - segStart + 5
-			segStart = i + 1
+	fixed (bytes) {
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextEscape8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+					outLen += 4
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
-	outLen + (n - segStart)
+	outLen
 }
 
 fun EscapedAttributeLength(s: String) -> I64 {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
-	var outLen: I64 = 0
-	var segStart: I64 = 0
+	var outLen: I64 = n
 	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b == b'&' || b == b'<' || b == b'>' {
-			outLen += i - segStart + 5
-			segStart = i + 1
-		} else if b == b'"' || b == b'\'' {
-			outLen += i - segStart + 6
-			segStart = i + 1
-		} else if b == b'\t' {
-			outLen += i - segStart + 4
-			segStart = i + 1
-		} else if b == b'\n' || b == b'\r' {
-			outLen += i - segStart + 5
-			segStart = i + 1
+	fixed (bytes) {
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipAttrPlain8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\n' || b == b'\r' {
+					outLen += 4
+				} else if b == b'"' || b == b'\'' {
+					outLen += 5
+				} else if b == b'\t' {
+					outLen += 3
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
-	outLen + (n - segStart)
+	outLen
 }
 
 /// Escapes `s` for XML element text (strictly validates UTF-8 and XML 1.0 characters first).
 pub fun EscapeText(s: String) -> String ! XmlError {
-	match ValidateXmlValue(s) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
+	let outLen = try ValidateAndMeasureText(s)
+	if outLen == s.Len() {
+		return .Ok(s)
 	}
-	var sb = StringBuilder.WithCapacity(s.Len() + 16)
+	var sb = StringBuilder.WithCapacity(outLen)
 	AppendEscapedText(var sb, s)
 	.Ok(sb.Build())
 }
 
 /// Escapes `s` for a double-quoted XML attribute value (including tab/LF/CR as numeric refs).
 pub fun EscapeAttributeValue(s: String) -> String ! XmlError {
-	match ValidateXmlValue(s) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
+	let outLen = try ValidateAndMeasureAttr(s)
+	if outLen == s.Len() {
+		return .Ok(s)
 	}
-	var sb = StringBuilder.WithCapacity(s.Len() + 16)
+	var sb = StringBuilder.WithCapacity(outLen)
 	AppendEscapedAttribute(var sb, s)
 	.Ok(sb.Build())
 }
@@ -273,6 +410,7 @@ def XmlWriter {
 		if attrs.Len() > self.limits.maxAttributes {
 			return .Err(XmlError.LimitExceeded("element exceeds maxAttributes limit (" + self.limits.maxAttributes.ToString() + ")"))
 		}
+		var tagLen: I64 = 3 + name.Len()
 		var i: I64 = 0
 		for i < attrs.Len() {
 			let a = attrs[i]
@@ -280,8 +418,8 @@ def XmlWriter {
 				.Ok(_) => {}
 				.Err(e) => return .Err(e)
 			}
-			match ValidateXmlValue(a.value) {
-				.Ok(_) => {}
+			let escLen = match ValidateAndMeasureAttr(a.value) {
+				.Ok(v) => v
 				.Err(e) => return .Err(e)
 			}
 			var j: I64 = 0
@@ -291,13 +429,7 @@ def XmlWriter {
 				}
 				j += 1
 			}
-			i += 1
-		}
-		var tagLen: I64 = 3 + name.Len()
-		i = 0
-		for i < attrs.Len() {
-			let a = attrs[i]
-			tagLen += 4 + a.name.Len() + EscapedAttributeLength(a.value)
+			tagLen += 4 + a.name.Len() + escLen
 			i += 1
 		}
 		match self.EnsureOutputBudget(tagLen) {
@@ -408,15 +540,19 @@ def XmlWriter {
 		if self.stack.Len() == 0 {
 			return .Err(XmlError.InvalidSyntax("text is not allowed outside the root element"))
 		}
-		match ValidateXmlValue(text) {
+		let escLen = match ValidateAndMeasureText(text) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		match self.EnsureOutputBudget(escLen) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		match self.EnsureOutputBudget(EscapedTextLength(text)) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(e)
+		if escLen == text.Len() {
+			AppendRawSlice(var self.sb, text.Bytes())
+		} else {
+			AppendEscapedText(var self.sb, text)
 		}
-		AppendEscapedText(var self.sb, text)
 		.Ok(.())
 	}
 

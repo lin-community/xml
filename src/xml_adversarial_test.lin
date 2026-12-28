@@ -177,3 +177,44 @@ fun TestAdversarialHugeAndMalformedAttributes(t: ^testing.Test) {
 	let entAttr = "<r big=\"" + "x".Repeat(1000) + "&evil;" + "y".Repeat(1000) + "\"/>"
 	ExpectXmlErr(t, Parse(entAttr), .UnsupportedEntity, "entity in huge attr")
 }
+
+@Test
+fun TestSwarBoundaryLengthsAndControls(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 7, 8, 15, 16, 17, 23, 24, 25, 31, 32, 33]
+	for ln in lengths {
+		let pad = "a".Repeat(ln)
+		// Plain text, escaped text, attribute values, comments, CDATA across 8-byte boundaries.
+		let docText = "<r a=\"" + pad + "\">" + pad + "</r>"
+		let doc = MustParseXml(t, docText)
+		t.Equal(doc.GetAttributeOr(doc.root, "a", ""), pad)
+		t.Equal(doc.TextContent(doc.root), pad)
+
+		let escText = ExpectXmlOk(t, EscapeText(pad), "EscapeText plain")
+		t.Equal(escText, pad)
+		let escSpecial = ExpectXmlOk(t, EscapeText(pad + "&<>"), "EscapeText special")
+		t.Equal(escSpecial, pad + "&amp;&lt;&gt;")
+		let escAttr = ExpectXmlOk(t, EscapeAttributeValue(pad + "\"'\t\n\r"), "EscapeAttr special")
+		t.Equal(escAttr, pad + "&quot;&apos;&#9;&#10;&#13;")
+
+		// Comment and CDATA at exact boundary offsets.
+		let cdoc = MustParseXml(t, "<r><!--" + pad + "--><![CDATA[" + pad + "]]></r>")
+		t.Equal(cdoc.TextContent(cdoc.root), pad)
+
+		// Illegal control character (0x01) at exact offset must be rejected.
+		let badCtrl = "<r>" + pad + "\x01" + "z</r>"
+		ExpectXmlErr(t, Parse(badCtrl), .InvalidCharacter, "control char at offset " + ln.ToString())
+		ExpectXmlErr(t, EscapeText(pad + "\x01"), .InvalidCharacter, "EscapeText control at " + ln.ToString())
+		ExpectXmlErr(t, EscapeAttributeValue(pad + "\x01"), .InvalidCharacter, "EscapeAttr control at " + ln.ToString())
+
+		// Raw '<' in attribute at exact boundary offset must be rejected.
+		ExpectXmlErr(t, Parse("<r a=\"" + pad + "<z\"/>"), .InvalidAttribute, "raw < in attr at " + ln.ToString())
+		// Double-dash in comment at exact boundary offset must be rejected.
+		ExpectXmlErr(t, Parse("<r><!--" + pad + "--bad--></r>"), .InvalidSyntax, "-- in comment at " + ln.ToString())
+		// ']]>' in text at exact boundary offset must be rejected.
+		ExpectXmlErr(t, Parse("<r>" + pad + "]]></r>"), .InvalidSyntax, "]]> in text at " + ln.ToString())
+	}
+	// Truncated UTF-8 at 8-byte boundary.
+	ExpectXmlErr(t, ValidateXmlBytes(("aaaaaaaa" + "\xC2").Bytes()), .InvalidUtf8, "truncated 2B utf8")
+	ExpectXmlErr(t, ValidateXmlBytes(("aaaaaaaa" + "\xE2\x82").Bytes()), .InvalidUtf8, "truncated 3B utf8")
+	ExpectXmlErr(t, ValidateXmlBytes(("aaaaaaaa" + "\xF0\x9F\x98").Bytes()), .InvalidUtf8, "truncated 4B utf8")
+}

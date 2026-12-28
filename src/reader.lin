@@ -3,6 +3,8 @@
 //! Security invariant: DTD and entity declarations are never processed. Any `<!DOCTYPE`,
 //! `<!ENTITY`, or non-predefined named entity reference returns `.UnsupportedEntity`.
 
+import core.mem
+
 /// A pull-parser event emitted by `XmlReader.Next`.
 pub enum XmlEvent {
 	XmlDecl {
@@ -118,27 +120,27 @@ def XmlReader {
 		let ln = end - start
 		let poolLen = self.namePool.Len()
 		var i: I64 = 0
-		for i < poolLen {
-			let existing = self.namePool[i]
-			if existing.Len() == ln {
-				let eb = existing.Bytes()
-				var eq = true
-				var j: I64 = 0
-				for j < ln && eq {
-					if eb[j] != bs[start + j] {
-						eq = false
-					} else {
-						j += 1
+		fixed (bs) {
+			// SAFETY: bs is pinned via fixed; ln == existing.Len() and start..end is in-bounds.
+			unsafe {
+				let src = bs.AsPtr() + start
+				for i < poolLen {
+					let existing = self.namePool[i]
+					if existing.Len() == ln {
+						var eq = false
+						fixed (existing) {
+							eq = mem.Equal(existing.AsPtr(), src, ln)
+						}
+						if eq {
+							return existing
+						}
 					}
-				}
-				if eq {
-					return existing
+					i += 1
 				}
 			}
-			i += 1
 		}
 		let s = String.FromBytes(bs[start..end])
-		if poolLen < 24 {
+		if poolLen < 32 {
 			self.namePool.Push(s)
 		}
 		s
@@ -422,20 +424,30 @@ def XmlReader {
 		var i = p0
 		var needSlow = false
 		var scanEnd = false
-		for !scanEnd {
-			if i >= n {
-				scanEnd = true
-			} else {
-				let c = bs[i]
-				if c == b'<' {
-					scanEnd = true
-				} else if c == b'&' || c == b'\r' {
-					needSlow = true
-					scanEnd = true
-				} else if c == b']' && i + 2 < n && bs[i + 1] == b']' && bs[i + 2] == b'>' {
-					return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + i.ToString()))
-				} else {
-					i += 1
+		fixed (bs) {
+			// SAFETY: bs is pinned via fixed; SkipPlainText8 uses subtraction-form `n - i >= 8`.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !scanEnd {
+					let fastEnd = SkipPlainText8(bp, i, n)
+					if fastEnd > i {
+						i = fastEnd
+					}
+					if i >= n {
+						scanEnd = true
+					} else {
+						let c = *(bp + i)
+						if c == b'<' {
+							scanEnd = true
+						} else if c == b'&' || c == b'\r' {
+							needSlow = true
+							scanEnd = true
+						} else if c == b']' && n - i >= 3 && *(bp + i + 1) == b']' && *(bp + i + 2) == b'>' {
+							return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + i.ToString()))
+						} else {
+							i += 1
+						}
+					}
 				}
 			}
 		}
