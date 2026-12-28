@@ -4,12 +4,12 @@ import std.testing
 
 fun BuildStressXml(rows: I64) -> String {
 	let sb = StringBuilder.WithCapacity(rows * 110 + 128)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog>")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8"?><catalog>"#)
 	var i: I64 = 0
 	for i < rows {
 		sb.Append("<row id=\"")
 		sb.AppendI64(i)
-		sb.Append("\" k=\"v")
+		sb.Append(#"" k="v"#)
 		sb.AppendI64(i % 10000)
 		sb.Append("\"><name>Item ")
 		sb.AppendI64(i)
@@ -68,7 +68,7 @@ fun TestStressLarge256KBXml(t: ^testing.Test) {
 
 @Test
 fun TestStressManySmallDocuments(t: ^testing.Test) {
-	let src = "<?xml version=\"1.0\"?><r a=\"1\" b=\"2\"><item>alpha &amp; beta</item><empty/></r>"
+	let src = #"<?xml version="1.0"?><r a="1" b="2"><item>alpha &amp; beta</item><empty/></r>"#
 	var nodes: I64 = 0
 	var i: I64 = 0
 	for i < 3000 {

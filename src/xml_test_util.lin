@@ -8,7 +8,7 @@ struct XmlTestRng {
 
 def XmlTestRng {
 	fun New(seed: U64) -> XmlTestRng {
-		XmlTestRng{ state: seed ^ 0x9E3779B97F4A7C15 as U64 }
+		XmlTestRng{ state: seed ^ (0x9E3779B97F4A7C15 as U64) }
 	}
 
 	fun Next(var self) -> U64 {
@@ -16,9 +16,9 @@ def XmlTestRng {
 		if x == 0 as U64 {
 			x = 0x9E3779B97F4A7C15 as U64
 		}
-		x = x ^ x << 13 as U64
-		x = x ^ x >> 7 as U64
-		x = x ^ x << 17 as U64
+		x = x ^ (x << (13 as U64))
+		x = x ^ (x >> (7 as U64))
+		x = x ^ (x << (17 as U64))
 		self.state = x
 		x
 	}
@@ -95,7 +95,9 @@ fun DocSignature(doc: XmlDoc) -> String {
 }
 
 fun AppendNodeSignature(doc: XmlDoc, idx: I32, sb: StringBuilder, counter: List[I64], maxVisits: I64) {
-	if counter[0] >= maxVisits { return }
+	if counter[0] >= maxVisits {
+		return
+	}
 	counter.Set(0, counter[0] + 1)
 	let node = match doc.NodeAt(idx) {
 		.Some(v) => v

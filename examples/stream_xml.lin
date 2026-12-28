@@ -1,7 +1,7 @@
 import xml
 
 pub fun Main() -> I64 {
-	let doc = match xml.Parse("<note id=\"1\"><msg>hi &amp; bye</msg></note>") {
+	let doc = match xml.Parse(#"<note id="1"><msg>hi &amp; bye</msg></note>"#) {
 		.Ok(d) => d
 		.Err(e) => {
 			Println("xml error: " + e.ToString())

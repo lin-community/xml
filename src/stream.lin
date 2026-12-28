@@ -20,7 +20,11 @@ pub struct XmlStreamReader[R] {
 def[R] XmlStreamReader[R] where R: io.Reader {
 	/// Creates a streaming reader bounded by `maxBytes` and `limits`.
 	pub fun New(inner: R, limits: XmlLimits, maxBytes: I64) -> XmlStreamReader[R] ! XmlError {
-		let cap = if maxBytes <= 0 { DEFAULT_STREAM_MAX_BYTES } else { maxBytes }
+		let cap = if maxBytes <= 0 {
+			DEFAULT_STREAM_MAX_BYTES
+		} else {
+			maxBytes
+		}
 		if cap > 268_435_456 {
 			return .Err(XmlError.New(.LimitExceeded, "xml stream: maxBytes exceeds 256 MiB"))
 		}
@@ -43,11 +47,15 @@ def[R] XmlStreamReader[R] where R: io.Reader {
 				let n = match self.inner.Read(chunk, 8192) {
 					.Ok(v) => v
 					.Err(e) => {
-						if e.kind == .Interrupted { continue }
+						if e.kind == .Interrupted {
+							continue
+						}
 						return .Err(XmlError.New(.InvalidSyntax, "xml stream read failed: " + e.ToString()))
 					}
 				}
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				if data.Len() + n > self.maxBytes {
 					return .Err(XmlError.New(.LimitExceeded, "xml stream exceeds maxBytes limit"))
 				}
@@ -93,7 +101,9 @@ def[W] XmlStreamWriter[W] where W: io.Writer {
 			let n = match self.inner.Write(bytes[off..bytes.Len()]) {
 				.Ok(v) => v
 				.Err(e) => {
-					if e.kind == .Interrupted { continue }
+					if e.kind == .Interrupted {
+						continue
+					}
 					return .Err(XmlError.New(.InvalidSyntax, "xml stream write failed: " + e.ToString()))
 				}
 			}

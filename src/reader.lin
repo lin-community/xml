@@ -131,7 +131,9 @@ def XmlReader {
 						j += 1
 					}
 				}
-				if eq { return existing }
+				if eq {
+					return existing
+				}
 			}
 			i += 1
 		}
@@ -153,11 +155,15 @@ def XmlReader {
 		let bs = self.src.Bytes()
 		let n = bs.Len()
 		let p = self.pos
-		if p + 5 > n { return false }
+		if p + 5 > n {
+			return false
+		}
 		if bs[p] != b'<' || bs[p + 1] != b'?' || bs[p + 2] != b'x' || bs[p + 3] != b'm' || bs[p + 4] != b'l' {
 			return false
 		}
-		if p + 5 == n { return true }
+		if p + 5 == n {
+			return true
+		}
 		let b = bs[p + 5]
 		b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'?'
 	}
@@ -170,7 +176,10 @@ def XmlReader {
 		let bytes = self.src.Bytes()
 		let n = bytes.Len()
 		if n > self.limits.maxBytes {
-			return .Err(self.Fail(.LimitExceeded, "input size " + n.ToString() + " exceeds maxBytes limit " + self.limits.maxBytes.ToString()))
+			return .Err(self.Fail(
+				.LimitExceeded,
+				"input size " + n.ToString() + " exceeds maxBytes limit " + self.limits.maxBytes.ToString(),
+			))
 		}
 		match ValidateXmlBytes(bytes) {
 			.Ok(_) => {}
@@ -227,11 +236,14 @@ def XmlReader {
 					return .Err(self.Fail(.InvalidSyntax, "missing whitespace between XML declaration pseudo-attributes"))
 				}
 				let nameStart = p
-				for p < n && (bs[p] >= b'A' && bs[p] <= b'Z' || bs[p] >= b'a' && bs[p] <= b'z') {
+				for p < n && ((bs[p] >= b'A' && bs[p] <= b'Z') || (bs[p] >= b'a' && bs[p] <= b'z')) {
 					p += 1
 				}
 				if p == nameStart {
-					return .Err(self.Fail(.InvalidSyntax, "invalid pseudo-attribute name in XML declaration at byte " + p.ToString()))
+					return .Err(self.Fail(
+						.InvalidSyntax,
+						"invalid pseudo-attribute name in XML declaration at byte " + p.ToString(),
+					))
 				}
 				let pname = self.InternName(bs, nameStart, p)
 				for p < n && IsXmlSpace(bs[p]) {
@@ -281,7 +293,10 @@ def XmlReader {
 						return .Err(self.Fail(.InvalidSyntax, "invalid encoding name in XML declaration"))
 					}
 					if !AsciiEqualIgnoreCase(value, "UTF-8") {
-						return .Err(self.Fail(.UnsupportedEncoding, "only UTF-8 XML documents are supported; got \"" + LabelName(value) + "\""))
+						return .Err(self.Fail(
+							.UnsupportedEncoding,
+							"only UTF-8 XML documents are supported; got \"" + LabelName(value) + "\"",
+						))
 					}
 					encoding = value
 					stage = 2
@@ -290,7 +305,7 @@ def XmlReader {
 						return .Err(self.Fail(.InvalidSyntax, "XML declaration standalone is out of order or duplicated"))
 					}
 					if value != "yes" && value != "no" {
-						return .Err(self.Fail(.InvalidSyntax, "XML declaration standalone must be \"yes\" or \"no\""))
+						return .Err(self.Fail(.InvalidSyntax, #"XML declaration standalone must be "yes" or "no""#))
 					}
 					standalone = value
 					stage = 3
@@ -343,7 +358,9 @@ def XmlReader {
 			}
 			return .Ok(.EndElement(name))
 		}
-		if self.done { return .Ok(.Eof) }
+		if self.done {
+			return .Ok(.Eof)
+		}
 		self.Step()
 	}
 
@@ -353,7 +370,11 @@ def XmlReader {
 		for true {
 			if self.pos >= n {
 				if self.depth > 0 {
-					let top = if self.stack.Len() > 0 { self.stack[self.stack.Len() - 1] } else { "" }
+					let top = if self.stack.Len() > 0 {
+						self.stack[self.stack.Len() - 1]
+					} else {
+						""
+					}
 					return .Err(self.Fail(.UnexpectedEof, "unexpected end of input; unclosed element <" + LabelName(top) + ">"))
 				}
 				if !self.seenRoot {
@@ -363,12 +384,16 @@ def XmlReader {
 				return .Ok(.Eof)
 			}
 			let b = bs[self.pos]
-			if b == b'<' { return self.ParseMarkup() }
+			if b == b'<' {
+				return self.ParseMarkup()
+			}
 			let text = match self.ParseTextChunk() {
 				.Ok(t) => t
 				.Err(e) => return .Err(e)
 			}
-			if self.depth > 0 { return .Ok(.Text(text)) }
+			if self.depth > 0 {
+				return .Ok(.Text(text))
+			}
 		}
 		.Ok(.Eof)
 	}
@@ -381,7 +406,11 @@ def XmlReader {
 			var p = p0
 			for p < n && bs[p] != b'<' {
 				if !IsXmlSpace(bs[p]) {
-					let where = if self.seenRoot { "after the root element" } else { "before the root element" }
+					let where = if self.seenRoot {
+						"after the root element"
+					} else {
+						"before the root element"
+					}
 					return .Err(self.Fail(.InvalidSyntax, "character data is not allowed " + where + " at byte " + p.ToString()))
 				}
 				p += 1

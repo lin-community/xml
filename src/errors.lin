@@ -131,7 +131,9 @@ def XmlError {
 def XmlError: ToString {
 	/// Formats this error as `"xml: <kind>: <message>"`.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return "xml: " + self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return "xml: " + self.kind.ToString()
+		}
 		"xml: " + self.kind.ToString() + ": " + self.message
 	}
 }

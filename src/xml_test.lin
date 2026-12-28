@@ -8,8 +8,30 @@ fun TestRejectMalformed(t: ^testing.Test, src: String, kind: XmlErrorKind, label
 
 @Test
 fun TestGoldenCanonicalDocuments(t: ^testing.Test) {
-	let cases: List[String] = ["<root/>", "<root></root>", "<a><b/><c>hi</c></a>", "<p>x <b>y</b> z</p>", "<root a=\"1\" b=\"2\">text &amp; more</root>", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root>你好</root>", "<?pi data?><!--comment--><r><![CDATA[<raw&>]]></r>", "<r a=\"x &quot;y&quot; &amp; &lt; z &#10; tab&#9;\"/>", "<r>a\r\nb\rc</r>", "<r xmlns:x=\"urn:test\" x:id=\"7\"/>"]
-	let expected: List[String] = ["<root/>", "<root/>", "<a><b/><c>hi</c></a>", "<p>x <b>y</b> z</p>", "<root a=\"1\" b=\"2\">text &amp; more</root>", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root>你好</root>", "<?pi data?><!--comment--><r><![CDATA[<raw&>]]></r>", "<r a=\"x &quot;y&quot; &amp; &lt; z &#10; tab&#9;\"/>", "<r>a\nb\nc</r>", "<r xmlns:x=\"urn:test\" x:id=\"7\"/>"]
+	let cases: List[String] = [
+		"<root/>",
+		"<root></root>",
+		"<a><b/><c>hi</c></a>",
+		"<p>x <b>y</b> z</p>",
+		#"<root a="1" b="2">text &amp; more</root>"#,
+		#"<?xml version="1.0" encoding="UTF-8"?><root>你好</root>"#,
+		"<?pi data?><!--comment--><r><![CDATA[<raw&>]]></r>",
+		#"<r a="x &quot;y&quot; &amp; &lt; z &#10; tab&#9;"/>"#,
+		"<r>a\r\nb\rc</r>",
+		#"<r xmlns:x="urn:test" x:id="7"/>"#,
+	]
+	let expected: List[String] = [
+		"<root/>",
+		"<root/>",
+		"<a><b/><c>hi</c></a>",
+		"<p>x <b>y</b> z</p>",
+		#"<root a="1" b="2">text &amp; more</root>"#,
+		#"<?xml version="1.0" encoding="UTF-8"?><root>你好</root>"#,
+		"<?pi data?><!--comment--><r><![CDATA[<raw&>]]></r>",
+		#"<r a="x &quot;y&quot; &amp; &lt; z &#10; tab&#9;"/>"#,
+		"<r>a\nb\nc</r>",
+		#"<r xmlns:x="urn:test" x:id="7"/>"#,
+	]
 	var i: I64 = 0
 	for i < cases.Len() {
 		let doc = MustParseXml(t, cases[i])
@@ -23,7 +45,7 @@ fun TestGoldenCanonicalDocuments(t: ^testing.Test) {
 
 @Test
 fun TestReaderEventSequenceAndPullState(t: ^testing.Test) {
-	let src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><!--c--><?pi d?><root a=\"1\">hi &amp; <![CDATA[x]]><child/>bye</root>"
+	let src = #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!--c--><?pi d?><root a="1">hi &amp; <![CDATA[x]]><child/>bye</root>"#
 	let events = ExpectXmlOk(t, ReadEvents(src), "ReadEvents")
 	let sig = EventsSignature(events)
 	let expected = "D(1.0|UTF-8|yes)M(c)P(pi|d)S(root;a=1)T(hi & )C(x)S(child)E(child)T(bye)E(root)"
@@ -92,7 +114,7 @@ fun TestTextEntitiesUtf8AndLineEndings(t: ^testing.Test) {
 	t.Equal(doc.TextContent(doc.root), "<>&'\"AB😀 中文 café")
 	let crlf = MustParseXml(t, "<r>a\r\nb\rc\n</r>")
 	t.Equal(crlf.TextContent(crlf.root), "a\nb\nc\n")
-	let attrStyle = MustParseXml(t, "<r a=\"x&#10;y&#9;z\"/>")
+	let attrStyle = MustParseXml(t, #"<r a="x&#10;y&#9;z"/>"#)
 	t.Equal(attrStyle.GetAttributeOr(attrStyle.root, "a", ""), "x\ny\tz")
 	let rawWs = MustParseXml(t, "<r a=\"x\ty\nz\r\nw\"/>")
 	t.Equal(rawWs.GetAttributeOr(rawWs.root, "a", ""), "x y z w")
@@ -100,7 +122,7 @@ fun TestTextEntitiesUtf8AndLineEndings(t: ^testing.Test) {
 
 @Test
 fun TestArenaDomQueriesAndSafeBounds(t: ^testing.Test) {
-	let src = "<?xml version=\"1.0\"?><catalog id=\"c1\"><item id=\"1\">one</item><item id=\"2\">two<b>!</b></item><note>tail</note></catalog>"
+	let src = #"<?xml version="1.0"?><catalog id="c1"><item id="1">one</item><item id="2">two<b>!</b></item><note>tail</note></catalog>"#
 	let doc = MustParseXml(t, src)
 	t.Equal(doc.root, 1 as I32, "root index")
 	t.Assert(doc.hasDecl, "hasDecl")
@@ -156,7 +178,7 @@ fun TestWriterStrictEscapingAndRoundtrip(t: ^testing.Test) {
 	t.AssertOk(w.EndElementNamed("child"))
 	t.AssertOk(w.EndElement())
 	let xml = ExpectXmlOk(t, w.Finish(), "writer finish")
-	t.Assert(xml.StartsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root id=\""), "writer decl/root prefix")
+	t.Assert(xml.StartsWith(#"<?xml version="1.0" encoding="UTF-8"?><root id=""#), "writer decl/root prefix")
 	let doc = MustParseXml(t, xml)
 	t.Equal(doc.GetAttributeOr(doc.root, "id", ""), "a\"b<c&d>e'f\t\n\r")
 	let child = t.AssertSome(doc.FindChild(doc.root, "child"))
@@ -191,7 +213,10 @@ fun TestWriterRejectsInvalidInputsAndState(t: ^testing.Test) {
 	t.AssertOk(w1.WriteText("x"))
 	t.AssertOk(w1.EndElement())
 	let w1xml = ExpectXmlOk(t, w1.Finish(), "w1 finish")
-	t.Assert(w1xml == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ok a=\"&lt;\">x</ok>", "writer escapes raw attr < and text")
+	t.Assert(
+		w1xml == #"<?xml version="1.0" encoding="UTF-8"?><ok a="&lt;">x</ok>"#,
+		"writer escapes raw attr < and text",
+	)
 	var w2 = XmlWriter.New()
 	ExpectXmlErr(t, w2.Finish(), .InvalidSyntax, "finish empty")
 	t.AssertOk(w2.StartElementNoAttrs("r"))
@@ -240,7 +265,11 @@ fun TestErrorFormattingAndLimitsDefaults(t: ^testing.Test) {
 	let e2 = XmlError.UnsupportedEntity("")
 	t.Equal(e2.ToString(), "xml: unsupported entity or DTD")
 	t.Equal(e2.Kind(), XmlErrorKind.UnsupportedEntity)
-	let kinds: List[XmlErrorKind] = [.InvalidSyntax, .UnexpectedEof, .MismatchedTag, .DuplicateAttribute, .InvalidAttribute, .InvalidName, .InvalidCharacter, .InvalidUtf8, .UnsupportedEntity, .UnsupportedEncoding, .LimitExceeded, .InvalidLimits]
+	let kinds: List[XmlErrorKind] = [
+		.InvalidSyntax, .UnexpectedEof, .MismatchedTag, .DuplicateAttribute, .InvalidAttribute,
+		.InvalidName, .InvalidCharacter, .InvalidUtf8, .UnsupportedEntity, .UnsupportedEncoding,
+		.LimitExceeded, .InvalidLimits,
+	]
 	var i = 0
 	for i < kinds.Len() {
 		let ex = XmlError.New(kinds[i], "m")
@@ -269,11 +298,14 @@ fun TestMiscValidConstructs(t: ^testing.Test) {
 	t.Equal(doc3.encoding, "utf-8")
 	t.Equal(doc3.standalone, "no")
 	let out = ExpectXmlOk(t, doc3.ToXml(), "utf-8 decl roundtrip")
-	t.Assert(out.StartsWith("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>"), "decl preserves encoding spelling")
+	t.Assert(
+		out.StartsWith(#"<?xml version="1.0" encoding="utf-8" standalone="no"?>"#),
+		"decl preserves encoding spelling",
+	)
 	let doc4 = MustParseXml(t, "<r>a &amp; b &lt; c &gt; d &apos; e &quot; f</r>")
 	t.Equal(doc4.TextContent(doc4.root), "a & b < c > d ' e \" f")
 
-	let stylesheet = "<?xml-stylesheet type=\"text/xsl\" href=\"style.xsl\"?><r/>"
+	let stylesheet = #"<?xml-stylesheet type="text/xsl" href="style.xsl"?><r/>"#
 	let doc5 = MustParseXml(t, stylesheet)
 	let evs = ExpectXmlOk(t, ReadEvents(stylesheet), "stylesheet PI events")
 	let sig = EventsSignature(evs)
@@ -291,29 +323,34 @@ fun TestMalformedMatrix(t: ^testing.Test) {
 	TestRejectMalformed(t, "<a/><b/>", .InvalidSyntax, "multiple roots")
 	TestRejectMalformed(t, "<a/>trailing", .InvalidSyntax, "text after root")
 	TestRejectMalformed(t, "leading<a/>", .InvalidSyntax, "text before root")
-	TestRejectMalformed(t, "<a b=\"1\" b=\"2\"/>", .DuplicateAttribute, "duplicate attr")
+	TestRejectMalformed(t, #"<a b="1" b="2"/>"#, .DuplicateAttribute, "duplicate attr")
 	TestRejectMalformed(t, "<a b=1/>", .InvalidAttribute, "unquoted attr")
-	TestRejectMalformed(t, "<a b=\"<\"/>", .InvalidAttribute, "raw < in attr")
-	TestRejectMalformed(t, "<a b=\"1\"c=\"2\"/>", .InvalidSyntax, "missing attr whitespace")
+	TestRejectMalformed(t, #"<a b="<"/>"#, .InvalidAttribute, "raw < in attr")
+	TestRejectMalformed(t, #"<a b="1"c="2"/>"#, .InvalidSyntax, "missing attr whitespace")
 	TestRejectMalformed(t, "<a b/>", .InvalidSyntax, "missing attr =")
-	TestRejectMalformed(t, "<a b=\"1\"></a", .UnexpectedEof, "unterminated end tag")
+	TestRejectMalformed(t, #"<a b="1"></a"#, .UnexpectedEof, "unterminated end tag")
 	TestRejectMalformed(t, "< a/>", .InvalidName, "space after <")
 	TestRejectMalformed(t, "<1a/>", .InvalidName, "invalid element start")
-	TestRejectMalformed(t, "<a b=\"1\" / >", .InvalidSyntax, "broken self close")
+	TestRejectMalformed(t, #"<a b="1" / >"#, .InvalidSyntax, "broken self close")
 	TestRejectMalformed(t, "<a>b]]>c</a>", .InvalidSyntax, "]]> in text")
 	TestRejectMalformed(t, "<!-- bad -- comment --><a/>", .InvalidSyntax, "-- in comment")
 	TestRejectMalformed(t, "<!-- unclosed", .UnexpectedEof, "unterminated comment")
 	TestRejectMalformed(t, "<![CDATA[x]]>", .InvalidSyntax, "cdata outside root")
 	TestRejectMalformed(t, "<a><![CDATA[x</a>", .UnexpectedEof, "unterminated cdata")
-	TestRejectMalformed(t, "<?xml version=\"1.0\"?>", .InvalidSyntax, "decl without root")
-	TestRejectMalformed(t, "<?xml version=\"1.1\"?><a/>", .InvalidSyntax, "xml 1.1 rejected")
-	TestRejectMalformed(t, "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>", .UnsupportedEncoding, "non-utf8 encoding")
-	TestRejectMalformed(t, "<?xml encoding=\"UTF-8\"?><a/>", .InvalidSyntax, "missing version")
-	TestRejectMalformed(t, "<a><?xml version=\"1.0\"?></a>", .InvalidSyntax, "late xml decl")
+	TestRejectMalformed(t, #"<?xml version="1.0"?>"#, .InvalidSyntax, "decl without root")
+	TestRejectMalformed(t, #"<?xml version="1.1"?><a/>"#, .InvalidSyntax, "xml 1.1 rejected")
+	TestRejectMalformed(
+		t,
+		#"<?xml version="1.0" encoding="ISO-8859-1"?><a/>"#,
+		.UnsupportedEncoding,
+		"non-utf8 encoding",
+	)
+	TestRejectMalformed(t, #"<?xml encoding="UTF-8"?><a/>"#, .InvalidSyntax, "missing version")
+	TestRejectMalformed(t, #"<a><?xml version="1.0"?></a>"#, .InvalidSyntax, "late xml decl")
 	TestRejectMalformed(t, "<!DOCTYPE html><html/>", .UnsupportedEntity, "doctype")
-	TestRejectMalformed(t, "<!ENTITY x \"y\"><a/>", .UnsupportedEntity, "entity declaration")
+	TestRejectMalformed(t, #"<!ENTITY x "y"><a/>"#, .UnsupportedEntity, "entity declaration")
 	TestRejectMalformed(t, "<a>&unknown;</a>", .UnsupportedEntity, "unknown entity")
-	TestRejectMalformed(t, "<a b=\"&unknown;\"/>", .UnsupportedEntity, "unknown entity in attr")
+	TestRejectMalformed(t, #"<a b="&unknown;"/>"#, .UnsupportedEntity, "unknown entity in attr")
 	TestRejectMalformed(t, "<a>&amp</a>", .InvalidSyntax, "unterminated entity")
 	TestRejectMalformed(t, "<a>&;</a>", .InvalidSyntax, "empty entity")
 	TestRejectMalformed(t, "<a>&#;</a>", .InvalidSyntax, "empty char ref")
@@ -322,7 +359,7 @@ fun TestMalformedMatrix(t: ^testing.Test) {
 	TestRejectMalformed(t, "<a>&#0;</a>", .InvalidCharacter, "NUL char ref")
 	TestRejectMalformed(t, "<a>&#xD800;</a>", .InvalidCharacter, "surrogate char ref")
 	TestRejectMalformed(t, "<a>&#x110000;</a>", .InvalidCharacter, "out of range char ref")
-	TestRejectMalformed(t, "<a><?xml version=\"1.0\"?></a>", .InvalidSyntax, "reserved PI target")
+	TestRejectMalformed(t, #"<a><?xml version="1.0"?></a>"#, .InvalidSyntax, "reserved PI target")
 	TestRejectMalformed(t, "<a><b></a></b>", .MismatchedTag, "crossed tags")
 }
 

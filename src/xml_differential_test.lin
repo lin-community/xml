@@ -58,7 +58,10 @@ fun NaiveEscapeAttrRef(s: String) -> String {
 
 fun SeedXmlString(seed: U64, targetBytes: I64) -> String {
 	var rng = XmlTestRng.New(seed)
-	let pool: Slice[String] = ["a", "Z", "0", " ", "<", ">", "&", "\"", "'", "\t", "\n", "\r", "中", "é", "😀", "]]>", "--", "?>", "text"]
+	let pool: Slice[String] = [
+		"a", "Z", "0", " ", "<", ">", "&", "\"", "'", "\t", "\n", "\r", "中", "é", "😀", "]]>",
+		"--", "?>", "text",
+	]
 	let sb = StringBuilder.New()
 	var guard: I64 = 0
 	for sb.Len() < targetBytes && guard < 400 {
@@ -86,7 +89,10 @@ fun TestDiffEscapeFastVsNaive(t: ^testing.Test) {
 fun GenXmlElement(sb: StringBuilder, var rng: XmlTestRng, depth: I64) {
 	let names: Slice[String] = ["item", "node", "a", "x-y", "ns:tag"]
 	let attrNames: Slice[String] = ["id", "k", "v", "x-a", "ns:q"]
-	let textPool: Slice[String] = ["hello", "a < b & c > d", "你好", "line1\nline2", "tab\there", "quote \" and '", "emoji 😀", "amp &amp; kept", "--"]
+	let textPool: Slice[String] = [
+		"hello", "a < b & c > d", "你好", "line1\nline2", "tab\there", "quote \" and '",
+		"emoji 😀", "amp &amp; kept", "--",
+	]
 	let name = names[rng.Mod(5 as U64) as I64]
 	sb.Append("<")
 	sb.Append(name)
@@ -143,9 +149,9 @@ fun GenXmlDoc(seed: U64) -> String {
 	let sb = StringBuilder.New()
 	let declKind = rng.Mod(3 as U64) as I64
 	if declKind == 0 {
-		sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+		sb.Append(#"<?xml version="1.0" encoding="UTF-8"?>"#)
 	} else if declKind == 1 {
-		sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+		sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
 	}
 	if rng.Mod(2 as U64) == 0 as U64 {
 		sb.Append("<!--prolog-->")

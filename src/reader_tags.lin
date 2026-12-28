@@ -9,17 +9,27 @@ def XmlReader {
 			return .Err(self.Fail(.UnexpectedEof, "unexpected end of input after '<'"))
 		}
 		let c = bs[p + 1]
-		if c == b'/' { return self.ParseEndTag() }
-		if c == b'?' { return self.ParseProcessingInstruction() }
-		if c == b'!' { return self.ParseBang() }
+		if c == b'/' {
+			return self.ParseEndTag()
+		}
+		if c == b'?' {
+			return self.ParseProcessingInstruction()
+		}
+		if c == b'!' {
+			return self.ParseBang()
+		}
 		self.ParseStartTag()
 	}
 
 	fun ParseBang(var self) -> XmlEvent ! XmlError {
 		let bs = self.src.Bytes()
 		let p = self.pos
-		if MatchesLiteral(bs, p, "<!--") { return self.ParseComment() }
-		if MatchesLiteral(bs, p, "<![CDATA[") { return self.ParseCdata() }
+		if MatchesLiteral(bs, p, "<!--") {
+			return self.ParseComment()
+		}
+		if MatchesLiteral(bs, p, "<![CDATA[") {
+			return self.ParseCdata()
+		}
 		if MatchesLiteral(bs, p, "<!DOCTYPE") {
 			return .Err(self.Fail(.UnsupportedEntity, "DOCTYPE declarations and external DTDs are forbidden by default"))
 		}
@@ -49,7 +59,9 @@ def XmlReader {
 				p += 1
 			}
 		}
-		if !found { return .Err(self.Fail(.UnexpectedEof, "unterminated comment")) }
+		if !found {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated comment"))
+		}
 		self.pos = p
 		.Ok(.Comment(NormalizeNewlines(bs[contentStart..contentEnd])))
 	}
@@ -91,7 +103,7 @@ def XmlReader {
 		}
 		let target = self.InternName(bs, nameStart, nameEnd)
 		if AsciiEqualIgnoreCase(target, "xml") {
-			return .Err(self.Fail(.InvalidSyntax, "processing instruction target \"xml\" is reserved"))
+			return .Err(self.Fail(.InvalidSyntax, #"processing instruction target "xml" is reserved"#))
 		}
 		p = nameEnd
 		var data = ""
@@ -102,7 +114,10 @@ def XmlReader {
 				return .Err(self.Fail(.UnexpectedEof, "unterminated processing instruction"))
 			}
 			if !IsXmlSpace(bs[p]) {
-				return .Err(self.Fail(.InvalidSyntax, "processing instruction target must be followed by whitespace or '?>' at byte " + p.ToString()))
+				return .Err(self.Fail(
+					.InvalidSyntax,
+					"processing instruction target must be followed by whitespace or '?>' at byte " + p.ToString(),
+				))
 			}
 			for p < n && IsXmlSpace(bs[p]) {
 				p += 1
@@ -146,7 +161,10 @@ def XmlReader {
 			return .Err(self.Fail(.UnexpectedEof, "unterminated end tag </" + LabelName(name) + ">"))
 		}
 		if bs[p] != b'>' {
-			return .Err(self.Fail(.InvalidSyntax, "expected '>' to close end tag </" + LabelName(name) + "> at byte " + p.ToString()))
+			return .Err(self.Fail(
+				.InvalidSyntax,
+				"expected '>' to close end tag </" + LabelName(name) + "> at byte " + p.ToString(),
+			))
 		}
 		p += 1
 		self.pos = p
@@ -155,7 +173,10 @@ def XmlReader {
 		}
 		let expected = self.stack[self.stack.Len() - 1]
 		if expected != name {
-			return .Err(self.Fail(.MismatchedTag, "mismatched closing tag: expected </" + LabelName(expected) + "> but found </" + LabelName(name) + ">"))
+			return .Err(self.Fail(
+				.MismatchedTag,
+				"mismatched closing tag: expected </" + LabelName(expected) + "> but found </" + LabelName(name) + ">",
+			))
 		}
 		_ = self.stack.Pop()
 		self.depth -= 1
@@ -208,10 +229,16 @@ def XmlReader {
 				}
 			} else {
 				if p == wsStart {
-					return .Err(self.Fail(.InvalidSyntax, "missing whitespace before attribute in start tag at byte " + p.ToString()))
+					return .Err(self.Fail(
+						.InvalidSyntax,
+						"missing whitespace before attribute in start tag at byte " + p.ToString(),
+					))
 				}
 				if attrs.Len() >= self.limits.maxAttributes {
-					return .Err(self.Fail(.LimitExceeded, "element exceeds maxAttributes limit (" + self.limits.maxAttributes.ToString() + ")"))
+					return .Err(self.Fail(
+						.LimitExceeded,
+						"element exceeds maxAttributes limit (" + self.limits.maxAttributes.ToString() + ")",
+					))
 				}
 				let anStart = p
 				let anEnd = ScanName(bs, p)
@@ -227,7 +254,10 @@ def XmlReader {
 					return .Err(self.Fail(.UnexpectedEof, "unterminated attribute in start tag <" + LabelName(name) + ">"))
 				}
 				if bs[p] != b'=' {
-					return .Err(self.Fail(.InvalidSyntax, "expected '=' after attribute name \"" + LabelName(aname) + "\" at byte " + p.ToString()))
+					return .Err(self.Fail(
+						.InvalidSyntax,
+						"expected '=' after attribute name \"" + LabelName(aname) + "\" at byte " + p.ToString(),
+					))
 				}
 				p += 1
 				for p < n && IsXmlSpace(bs[p]) {
@@ -238,7 +268,10 @@ def XmlReader {
 				}
 				let q = bs[p]
 				if q != b'"' && q != b'\'' {
-					return .Err(self.Fail(.InvalidAttribute, "attribute value for \"" + LabelName(aname) + "\" must be quoted at byte " + p.ToString()))
+					return .Err(self.Fail(
+						.InvalidAttribute,
+						"attribute value for \"" + LabelName(aname) + "\" must be quoted at byte " + p.ToString(),
+					))
 				}
 				p += 1
 				var valEnd = p
@@ -252,7 +285,10 @@ def XmlReader {
 					if c == q {
 						valScanDone = true
 					} else if c == b'<' {
-						return .Err(self.Fail(.InvalidAttribute, "raw '<' is not allowed in attribute value at byte " + valEnd.ToString()))
+						return .Err(self.Fail(
+							.InvalidAttribute,
+							"raw '<' is not allowed in attribute value at byte " + valEnd.ToString(),
+						))
 					} else if c == b'&' || c == b'\r' || c == b'\n' || c == b'\t' {
 						simple = false
 						valEnd += 1

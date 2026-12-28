@@ -225,7 +225,7 @@ def XmlWriter {
 			}
 		}
 		if standalone.Len() > 0 && standalone != "yes" && standalone != "no" {
-			return .Err(XmlError.InvalidSyntax("standalone must be \"yes\" or \"no\""))
+			return .Err(XmlError.InvalidSyntax(#"standalone must be "yes" or "no""#))
 		}
 		var declLen: I64 = 18 + version.Len()
 		if encoding.Len() > 0 {
@@ -481,7 +481,7 @@ def XmlWriter {
 			.Err(e) => return .Err(e)
 		}
 		if AsciiEqualIgnoreCase(target, "xml") {
-			return .Err(XmlError.InvalidSyntax("processing instruction target \"xml\" is reserved"))
+			return .Err(XmlError.InvalidSyntax(#"processing instruction target "xml" is reserved"#))
 		}
 		match ValidateXmlValue(data) {
 			.Ok(_) => {}
@@ -535,6 +535,8 @@ def XmlWriter {
 }
 
 fun AppendRawSlice(var sb: StringBuilder, bytes: Slice[U8]) {
-	if bytes.Len() == 0 { return }
+	if bytes.Len() == 0 {
+		return
+	}
 	sb.AppendSlice(bytes)
 }

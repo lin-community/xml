@@ -10,8 +10,10 @@ fun NormalizeNewlines(bs: Slice[U8]) -> String {
 		}
 		i += 1
 	}
-	if !hasCr { return String.FromBytes(bs) }
-	var sb = StringBuilder.WithCapacity(n)
+	if !hasCr {
+		return String.FromBytes(bs)
+	}
+	let sb = StringBuilder.WithCapacity(n)
 	var segStart: I64 = 0
 	i = 0
 	for i < n {
@@ -36,8 +38,11 @@ fun NormalizeNewlines(bs: Slice[U8]) -> String {
 }
 
 fun IsEntityNameByte(b: U8) -> Bool {
-	if b >= 0x80 as U8 { return true }
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-' || b == b'.' || b == b':'
+	if b >= 0x80 as U8 {
+		return true
+	}
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+		b == b'_' || b == b'-' || b == b'.' || b == b':'
 }
 
 struct DecodedEntity {
@@ -141,19 +146,19 @@ fun PutCodepointToBuffer(var buf: Array[U8, 256], off: I64, cp: U32) -> I64 {
 		return off + 1
 	}
 	if cp <= 0x7FF as U32 {
-		buf[off] = (0xC0 as U32 | cp >> 6) as U8
-		buf[off + 1] = (0x80 as U32 | cp & 0x3F as U32) as U8
+		buf[off] = ((0xC0 as U32) | (cp >> 6)) as U8
+		buf[off + 1] = ((0x80 as U32) | (cp & (0x3F as U32))) as U8
 		return off + 2
 	}
 	if cp <= 0xFFFF as U32 {
-		buf[off] = (0xE0 as U32 | cp >> 12) as U8
-		buf[off + 1] = (0x80 as U32 | cp >> 6 & 0x3F as U32) as U8
-		buf[off + 2] = (0x80 as U32 | cp & 0x3F as U32) as U8
+		buf[off] = ((0xE0 as U32) | (cp >> 12)) as U8
+		buf[off + 1] = ((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8
+		buf[off + 2] = ((0x80 as U32) | (cp & (0x3F as U32))) as U8
 		return off + 3
 	}
-	buf[off] = (0xF0 as U32 | cp >> 18) as U8
-	buf[off + 1] = (0x80 as U32 | cp >> 12 & 0x3F as U32) as U8
-	buf[off + 2] = (0x80 as U32 | cp >> 6 & 0x3F as U32) as U8
-	buf[off + 3] = (0x80 as U32 | cp & 0x3F as U32) as U8
+	buf[off] = ((0xF0 as U32) | (cp >> 18)) as U8
+	buf[off + 1] = ((0x80 as U32) | ((cp >> 12) & (0x3F as U32))) as U8
+	buf[off + 2] = ((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8
+	buf[off + 3] = ((0x80 as U32) | (cp & (0x3F as U32))) as U8
 	off + 4
 }

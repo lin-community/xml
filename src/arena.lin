@@ -84,7 +84,11 @@ fun LinkChild(nodes: List[XmlNode], parent: I32, child: I32) {
 }
 
 fun AppendLeafNode(doc: XmlDoc, stack: List[I32], kind: XmlNodeKind, name: String, value: String) {
-	let parent: I32 = if stack.Len() > 0 { stack[stack.Len() - 1] } else { DOC_NODE }
+	let parent: I32 = if stack.Len() > 0 {
+		stack[stack.Len() - 1]
+	} else {
+		DOC_NODE
+	}
 	let idx = doc.nodes.Len() as I32
 	doc.nodes.Push(NewXmlNode(kind, name, value, parent, NO_ATTR, 0 as I32))
 	LinkChild(doc.nodes, parent, idx)
@@ -137,7 +141,11 @@ def XmlDoc {
 					doc.standalone = st
 				}
 				.StartElement{ name: n; attributes: attrs } => {
-					let parent: I32 = if stack.Len() > 0 { stack[stack.Len() - 1] } else { DOC_NODE }
+					let parent: I32 = if stack.Len() > 0 {
+						stack[stack.Len() - 1]
+					} else {
+						DOC_NODE
+					}
 					var firstAttr: I32 = NO_ATTR
 					var attrCount: I32 = 0 as I32
 					var k = attrs.Len() - 1
@@ -198,13 +206,17 @@ def XmlDoc {
 
 	/// Returns a copy of node `idx`, or `.None` when the index is out of range.
 	pub fun NodeAt(self, idx: I32) -> ?XmlNode {
-		if idx < 0 { return .None }
+		if idx < 0 {
+			return .None
+		}
 		self.nodes.Get(idx as I64)
 	}
 
 	/// Returns the number of attributes recorded on `nodeIdx`.
 	pub fun AttributeCount(self, nodeIdx: I32) -> I64 {
-		if nodeIdx < 0 { return 0 }
+		if nodeIdx < 0 {
+			return 0
+		}
 		match self.nodes.Get(nodeIdx as I64) {
 			.Some(n) => n.attrCount as I64
 			.None => 0
@@ -214,7 +226,9 @@ def XmlDoc {
 	/// Materializes the attributes of `nodeIdx` in document order.
 	pub fun Attributes(self, nodeIdx: I32) -> List[XmlAttribute] {
 		let out: List[XmlAttribute] = []
-		if nodeIdx < 0 { return out }
+		if nodeIdx < 0 {
+			return out
+		}
 		let node = match self.nodes.Get(nodeIdx as I64) {
 			.Some(v) => v
 			.None => return out
@@ -239,7 +253,9 @@ def XmlDoc {
 
 	/// Returns the value of attribute `name` on `nodeIdx`, or `.None` when absent.
 	pub fun GetAttribute(self, nodeIdx: I32, name: String) -> ?String {
-		if nodeIdx < 0 { return .None }
+		if nodeIdx < 0 {
+			return .None
+		}
 		let node = match self.nodes.Get(nodeIdx as I64) {
 			.Some(v) => v
 			.None => return .None
@@ -250,7 +266,9 @@ def XmlDoc {
 		for a != NO_ATTR && guard < limit {
 			match self.attributes.Get(a as I64) {
 				.Some(e) => {
-					if e.name == name { return .Some(e.value) }
+					if e.name == name {
+						return .Some(e.value)
+					}
 					a = e.next
 				}
 				.None => {
@@ -273,7 +291,9 @@ def XmlDoc {
 	/// Materializes direct child node indices of `parentIdx` in document order.
 	pub fun ChildNodes(self, parentIdx: I32) -> List[I32] {
 		let out: List[I32] = []
-		if parentIdx < 0 { return out }
+		if parentIdx < 0 {
+			return out
+		}
 		let node = match self.nodes.Get(parentIdx as I64) {
 			.Some(v) => v
 			.None => return out
@@ -321,7 +341,7 @@ def XmlDoc {
 
 	/// Concatenates all descendant text and CDATA content of `nodeIdx` in document order.
 	pub fun TextContent(self, nodeIdx: I32) -> String {
-		var sb = StringBuilder.New()
+		let sb = StringBuilder.New()
 		let stack: List[I32] = [nodeIdx]
 		let maxVisits = self.nodes.Len() * 2 + 16
 		var visits: I64 = 0
@@ -376,7 +396,9 @@ def XmlDoc {
 				.Some(n) => {
 					match n.kind {
 						.Element => {
-							if n.name == name { return .Some(idx) }
+							if n.name == name {
+								return .Some(idx)
+							}
 						}
 						_ => {}
 					}
@@ -436,7 +458,14 @@ def XmlDoc {
 	}
 }
 
-fun SerializeChildren(var w: XmlWriter, doc: XmlDoc, first: I32, counter: List[I64], maxVisits: I64, attrBuf: List[XmlAttribute]) -> Unit ! XmlError {
+fun SerializeChildren(
+	var w: XmlWriter,
+	doc: XmlDoc,
+	first: I32,
+	counter: List[I64],
+	maxVisits: I64,
+	attrBuf: List[XmlAttribute],
+) -> Unit ! XmlError {
 	var c = first
 	var guard: I64 = 0
 	let limit = doc.nodes.Len() + 1
@@ -458,7 +487,14 @@ fun SerializeChildren(var w: XmlWriter, doc: XmlDoc, first: I32, counter: List[I
 	.Ok(.())
 }
 
-fun SerializeNode(var w: XmlWriter, doc: XmlDoc, idx: I32, counter: List[I64], maxVisits: I64, attrBuf: List[XmlAttribute]) -> Unit ! XmlError {
+fun SerializeNode(
+	var w: XmlWriter,
+	doc: XmlDoc,
+	idx: I32,
+	counter: List[I64],
+	maxVisits: I64,
+	attrBuf: List[XmlAttribute],
+) -> Unit ! XmlError {
 	if counter[0] >= maxVisits {
 		return .Err(XmlError.InvalidSyntax("DOM contains a cycle or exceeds traversal budget"))
 	}

@@ -11,9 +11,13 @@ struct MemReader {
 
 def MemReader: io.Reader {
 	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max <= 0 { return .Ok(0) }
+		if max <= 0 {
+			return .Ok(0)
+		}
 		let rem = self.data.Len() - self.pos
-		if rem <= 0 { return .Ok(0) }
+		if rem <= 0 {
+			return .Ok(0)
+		}
 		var take = max
 		if self.chunk < take {
 			take = self.chunk
@@ -52,7 +56,7 @@ fun TestXmlStreamWriterAndReaderRoundTrip(t: ^testing.Test) {
 		}
 	}
 	let raw = String.FromBytes(out.data.AsSlice())
-	t.Assert(raw.Contains("k=\"a&amp;b&quot;c\""), "attr must be escaped")
+	t.Assert(raw.Contains(#"k="a&amp;b&quot;c""#), "attr must be escaped")
 	t.Assert(raw.Contains("hello &lt;xml&gt; &amp; world"), "text must be escaped")
 
 	var sr = match XmlStreamReader[MemReader].New(MemReader{ data: out.data; pos: 0; chunk: 5 }, XmlLimits{}, 4096) {

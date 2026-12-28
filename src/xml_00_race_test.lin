@@ -3,7 +3,12 @@
 import std.testing
 
 fun XmlRaceWorker(shared: XmlDoc, seed: U64, iters: I64) -> Bool {
-	let docs: Slice[String] = ["<a id=\"1\"><b>x</b></a>", "<?xml version=\"1.0\"?><r a=\"&amp;\">t&amp;t</r>", "<root><c>1</c><c>2</c></root>", "<r><![CDATA[hi]]><!--c--><?pi d?></r>"]
+	let docs: Slice[String] = [
+		#"<a id="1"><b>x</b></a>"#,
+		#"<?xml version="1.0"?><r a="&amp;">t&amp;t</r>"#,
+		"<root><c>1</c><c>2</c></root>",
+		"<r><![CDATA[hi]]><!--c--><?pi d?></r>",
+	]
 	var ok = true
 	var i: I64 = 0
 	for i < iters {
@@ -108,7 +113,7 @@ fun TestConcurrentSharedXmlRace(t: ^testing.Test) {
 	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (run the 8-coroutine shared-DOM race test
 	// before allocation-heavy sequential tests; keep high-churn parsing periodic to avoid stale
 	// race shadow addresses reused by 0.20.2's race checker).
-	let shared = MustParseXml(t, "<root id=\"shared-1\"><item>alpha-</item><item>beta</item></root>")
+	let shared = MustParseXml(t, #"<root id="shared-1"><item>alpha-</item><item>beta</item></root>"#)
 	let tasks: List[Task[Bool]] = []
 	var w: I64 = 0
 	for w < 8 {
@@ -122,5 +127,8 @@ fun TestConcurrentSharedXmlRace(t: ^testing.Test) {
 			allOk = false
 		}
 	}
-	t.Assert(allOk, "8 concurrent workers completed shared DOM reads, independent parses, error injection, and serialization without errors")
+	t.Assert(
+		allOk,
+		"8 concurrent workers completed shared DOM reads, independent parses, error injection, and serialization without errors",
+	)
 }
