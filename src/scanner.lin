@@ -1,220 +1,338 @@
 //! Low-level UTF-8, XML 1.0 character, and Name validation shared by reader and writer.
+//! Uses cross-platform `core.simd.U8x16` vectorized scanning (NEON / SSE2 / WASM SIMD128).
 
+import core.bits
 import core.mem
+import core.simd
 
-const XML_SWAR_ONES: U64 = 0x0101010101010101 as U64
-const XML_SWAR_HIGHS: U64 = 0x8080808080808080 as U64
-const XML_SWAR_PLUS_60: U64 = 0x6060606060606060 as U64
-const XML_SWAR_LT: U64 = 0x3C3C3C3C3C3C3C3C as U64 // b'<'
-const XML_SWAR_GT: U64 = 0x3E3E3E3E3E3E3E3E as U64 // b'>'
-const XML_SWAR_AMP: U64 = 0x2626262626262626 as U64 // b'&'
-const XML_SWAR_CR: U64 = 0x0D0D0D0D0D0D0D0D as U64 // b'\r'
-const XML_SWAR_LF: U64 = 0x0A0A0A0A0A0A0A0A as U64 // b'\n'
-const XML_SWAR_TAB: U64 = 0x0909090909090909 as U64 // b'\t'
-const XML_SWAR_QUOT: U64 = 0x2222222222222222 as U64 // b'"'
-const XML_SWAR_APOS: U64 = 0x2727272727272727 as U64 // b'\''
-const XML_SWAR_RBRACK: U64 = 0x5D5D5D5D5D5D5D5D as U64 // b']'
-const XML_SWAR_DASH: U64 = 0x2D2D2D2D2D2D2D2D as U64 // b'-'
+// 256-entry LUT: 1 for ASCII XML 1.0 NameStartChar ([A-Za-z_:]), 0 otherwise.
+const ASCII_NAME_START_LUT: Array[U8, 256] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
 
-@Inline
+// ':'=58
+// 'A'..'O'
+// 'P'..'Z', '_'=95
+// 'a'..'o'
+// 'p'..'z'
+
+// 256-entry LUT: 1 for ASCII XML 1.0 NameChar ([A-Za-z0-9_:.-]), 0 otherwise.
+const ASCII_NAME_CHAR_LUT: Array[U8, 256] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+// '-'=45, '.'=46
+// '0'..'9', ':'=58
+// 'A'..'O'
+// 'P'..'Z', '_'=95
+// 'a'..'o'
+// 'p'..'z'
+
+/// Fast-skips 64/16-byte SIMD runs of legal XML 1.0 printable ASCII `[0x20, 0x7F]`.
 @NoGC
-fun XmlHasZeroByte(v: U64) -> Bool {
-	(v - XML_SWAR_ONES & ~v & XML_SWAR_HIGHS) != 0 as U64
+fun SkipPrintableAscii(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` / `>= 64` guarantees valid loads.
+	unsafe {
+		if end - i >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			for end - i >= 64 {
+				let v0 = simd.U8x16.Load(p + i)
+				let v1 = simd.U8x16.Load(p + i + 16)
+				let v2 = simd.U8x16.Load(p + i + 32)
+				let v3 = simd.U8x16.Load(p + i + 48)
+				let anyHi = v0.BitOr(v1).BitOr(v2.BitOr(v3)).BitAnd(vHi).EqMask(vZero)
+				if anyHi != 0xFFFFu32 {
+					break
+				}
+				let minAll = v0.Min(v1).Min(v2.Min(v3))
+				if minAll.Max(vCtrl).EqMask(vCtrl) != 0u32 {
+					break
+				}
+				i += 64
+			}
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let ctrl = v.Max(vCtrl).EqMask(vCtrl)
+				let bad = nonAscii | ctrl
+				if bad != 0u32 {
+					return i + bits.TrailingZeros32(bad) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
 }
 
-@Inline
+/// Fast-scans for `<`, `&`, `\r`, or `]` using `U8x16` SIMD, returning the exact stop byte or `end`.
 @NoGC
-fun XmlAllPrintableAscii8(w: U64) -> Bool {
-	// Zero false positives/negatives & zero cross-byte carry: every byte in [0x00, 0x7F]
-	// satisfies (b + 0x60) & 0x80 != 0 iff b >= 0x20.
-	(w & XML_SWAR_HIGHS) == 0 as U64 && (w + XML_SWAR_PLUS_60 & XML_SWAR_HIGHS) == XML_SWAR_HIGHS
+fun SkipPlainText8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vLt = simd.U8x16.Splat(b'<')
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vCr = simd.U8x16.Splat(b'\r')
+			let vRb = simd.U8x16.Splat(b']')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let m = v.EqMask(vLt) | v.EqMask(vAmp) | v.EqMask(vCr) | v.EqMask(vRb)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
 }
 
-@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
-	/// Fast-skips 8-byte runs of legal XML 1.0 printable ASCII `[0x20, 0x7F]`.
-	@NoGC
-	fun SkipPrintableAscii(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if !XmlAllPrintableAscii8(w) {
-					return i
+/// Fast-scans for `&`, `<`, `>`, or `\r` using `U8x16` SIMD, returning the exact stop byte or `end`.
+@NoGC
+fun SkipTextEscape8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vLt = simd.U8x16.Splat(b'<')
+			let vGt = simd.U8x16.Splat(b'>')
+			let vCr = simd.U8x16.Splat(b'\r')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let m = v.EqMask(vAmp) | v.EqMask(vLt) | v.EqMask(vGt) | v.EqMask(vCr)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
 				}
-				i += 8
+				i += 16
 			}
 		}
-		i
 	}
+	i
+}
 
-	/// Fast-skips 8-byte runs containing none of `<`, `&`, `\r`, `]`.
-	@NoGC
-	fun SkipPlainText8(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if XmlHasZeroByte(w ^ XML_SWAR_LT) || XmlHasZeroByte(w ^ XML_SWAR_AMP) ||
-						XmlHasZeroByte(w ^ XML_SWAR_CR) || XmlHasZeroByte(w ^ XML_SWAR_RBRACK) {
-					return i
+/// Fast-scans legal XML printable ASCII safe in attribute values (no non-ASCII, `<=0x1F`, `&<>"'`).
+@NoGC
+fun SkipAttrPlain8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vLt = simd.U8x16.Splat(b'<')
+			let vGt = simd.U8x16.Splat(b'>')
+			let vQuot = simd.U8x16.Splat(b'"')
+			let vApos = simd.U8x16.Splat(b'\'')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let m = nonAscii | v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vAmp) | v.EqMask(vLt) |
+					v.EqMask(vGt) | v.EqMask(vQuot) | v.EqMask(vApos)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
 				}
-				i += 8
+				i += 16
 			}
 		}
-		i
 	}
+	i
+}
 
-	/// Fast-skips 8-byte runs containing none of `&`, `<`, `>`, `\r`.
-	@NoGC
-	fun SkipTextEscape8(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if XmlHasZeroByte(w ^ XML_SWAR_AMP) || XmlHasZeroByte(w ^ XML_SWAR_LT) ||
-						XmlHasZeroByte(w ^ XML_SWAR_GT) || XmlHasZeroByte(w ^ XML_SWAR_CR) {
-					return i
+/// Fast-scans for `q`, `<`, `&`, `\r`, `\n`, or `\t` using `U8x16` SIMD.
+@NoGC
+fun SkipAttrVal8(p: *U8, start: I64, end: I64, q: U8) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vQ = simd.U8x16.Splat(q)
+			let vLt = simd.U8x16.Splat(b'<')
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vCr = simd.U8x16.Splat(b'\r')
+			let vLf = simd.U8x16.Splat(b'\n')
+			let vTab = simd.U8x16.Splat(b'\t')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let m = v.EqMask(vQ) | v.EqMask(vLt) | v.EqMask(vAmp) | v.EqMask(vCr) | v.EqMask(vLf) | v.EqMask(vTab)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
 				}
-				i += 8
+				i += 16
 			}
 		}
-		i
 	}
+	i
+}
 
-	/// Fast-skips 8-byte runs of legal XML printable ASCII safe in attribute values (no `&<>"'\t\n\r`).
-	@NoGC
-	fun SkipAttrPlain8(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if !XmlAllPrintableAscii8(w) || XmlHasZeroByte(w ^ XML_SWAR_AMP) ||
-						XmlHasZeroByte(w ^ XML_SWAR_LT) || XmlHasZeroByte(w ^ XML_SWAR_GT) ||
-						XmlHasZeroByte(w ^ XML_SWAR_QUOT) || XmlHasZeroByte(w ^ XML_SWAR_APOS) {
-					return i
+/// Fast-scans for `target` byte using `U8x16` SIMD, returning exact stop byte or `end`.
+@NoGC
+fun FindByteSimd(p: *U8, start: I64, end: I64, target: U8) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vt = simd.U8x16.Splat(target)
+			for end - i >= 16 {
+				let m = simd.U8x16.Load(p + i).EqMask(vt)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
 				}
-				i += 8
+				i += 16
 			}
 		}
-		i
+		for i < end {
+			if *(p + i) == target {
+				return i
+			}
+			i += 1
+		}
 	}
+	end
+}
 
-	/// Fast-skips 8-byte runs containing none of `q`, `<`, `&`, `\r`, `\n`, `\t`.
-	@NoGC
-	fun SkipAttrVal8(p: *U8, start: I64, end: I64, q: U8) -> I64 {
-		var i = start
-		let qSplat = q as U64 * XML_SWAR_ONES
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if XmlHasZeroByte(w ^ qSplat) || XmlHasZeroByte(w ^ XML_SWAR_LT) ||
-						XmlHasZeroByte(w ^ XML_SWAR_AMP) || XmlHasZeroByte(w ^ XML_SWAR_CR) ||
-						XmlHasZeroByte(w ^ XML_SWAR_LF) || XmlHasZeroByte(w ^ XML_SWAR_TAB) {
-					return i
+/// Fast-scans for `'-'` using `U8x16` SIMD.
+@NoGC
+fun SkipNotDash8(p: *U8, start: I64, end: I64) -> I64 {
+	FindByteSimd(p, start, end, b'-')
+}
+
+/// Fast-scans for `']'` using `U8x16` SIMD.
+@NoGC
+fun SkipNotRBracket8(p: *U8, start: I64, end: I64) -> I64 {
+	FindByteSimd(p, start, end, b']')
+}
+
+/// Fast-scans legal XML printable ASCII safe in text (no non-ASCII, `<=0x1F`, `&<>`).
+@NoGC
+fun SkipTextSafePrintable8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vLt = simd.U8x16.Splat(b'<')
+			let vGt = simd.U8x16.Splat(b'>')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let m = nonAscii | v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vAmp) | v.EqMask(vLt) | v.EqMask(vGt)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
 				}
-				i += 8
+				i += 16
 			}
 		}
-		i
 	}
+	i
+}
 
-	/// Fast-skips 8-byte runs containing no `'-'`.
-	@NoGC
-	fun SkipNotDash8(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if XmlHasZeroByte(w ^ XML_SWAR_DASH) {
-					return i
-				}
-				i += 8
-			}
-		}
-		i
+/// Fast-appends raw bytes from `src[start..end]` to `dst`.
+fun AppendRawBytes(dst: List[U8], src: Slice[U8], start: I64, end: I64) {
+	let n = end - start
+	if n <= 0 {
+		return
 	}
-
-	/// Fast-skips 8-byte runs containing no `']'`.
-	@NoGC
-	fun SkipNotRBracket8(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, src) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; `[start, end)` is within `src`.
 		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if XmlHasZeroByte(w ^ XML_SWAR_RBRACK) {
-					return i
+			let dp = dst.AsPtr() + base
+			let sp = src.AsPtr() + start
+			if n <= 16 {
+				var i = 0
+				for i < n {
+					*(dp + i) = *(sp + i)
+					i += 1
 				}
-				i += 8
+			} else {
+				mem.Copy(dp, sp, n)
 			}
+			dst.SetLen(base + n)
 		}
-		i
-	}
-
-	/// Fast-skips 8-byte runs of legal XML printable ASCII safe in text (no `&<>\r`).
-	@NoGC
-	fun SkipTextSafePrintable8(p: *U8, start: I64, end: I64) -> I64 {
-		var i = start
-		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
-		unsafe {
-			for end - i >= 8 {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if !XmlAllPrintableAscii8(w) || XmlHasZeroByte(w ^ XML_SWAR_AMP) ||
-						XmlHasZeroByte(w ^ XML_SWAR_LT) || XmlHasZeroByte(w ^ XML_SWAR_GT) {
-					return i
-				}
-				i += 8
-			}
-		}
-		i
 	}
 }
 
-@When(!(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)) {
-	@NoGC
-	fun SkipPrintableAscii(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
+/// Fast-appends raw string bytes to `dst`.
+fun AppendRawStr(dst: List[U8], s: String) {
+	let n = s.Len()
+	if n == 0 {
+		return
 	}
-
-	@NoGC
-	fun SkipPlainText8(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; both buffers pinned.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			let sp = s.AsPtr()
+			if n <= 16 {
+				var i = 0
+				for i < n {
+					*(dp + i) = *(sp + i)
+					i += 1
+				}
+			} else {
+				mem.Copy(dp, sp, n)
+			}
+			dst.SetLen(base + n)
+		}
 	}
+}
 
-	@NoGC
-	fun SkipTextEscape8(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
-	}
-
-	@NoGC
-	fun SkipAttrPlain8(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
-	}
-
-	@NoGC
-	fun SkipAttrVal8(_p: *U8, start: I64, _end: I64, _q: U8) -> I64 {
-		start
-	}
-
-	@NoGC
-	fun SkipNotDash8(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
-	}
-
-	@NoGC
-	fun SkipNotRBracket8(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
-	}
-
-	@NoGC
-	fun SkipTextSafePrintable8(_p: *U8, start: I64, _end: I64) -> I64 {
-		start
+/// Appends the UTF-8 encoding of a legal XML scalar value to a `List[U8]`.
+fun AppendCodepointToList(dst: List[U8], cp: U32) {
+	if cp <= 0x7F as U32 {
+		dst.Push(cp as U8)
+	} else if cp <= 0x7FF as U32 {
+		dst.Push(((0xC0 as U32) | (cp >> 6)) as U8)
+		dst.Push(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	} else if cp <= 0xFFFF as U32 {
+		dst.Push(((0xE0 as U32) | (cp >> 12)) as U8)
+		dst.Push(((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8)
+		dst.Push(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	} else {
+		dst.Push(((0xF0 as U32) | (cp >> 18)) as U8)
+		dst.Push(((0x80 as U32) | ((cp >> 12) & (0x3F as U32))) as U8)
+		dst.Push(((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8)
+		dst.Push(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
 	}
 }
 
@@ -300,13 +418,12 @@ pub fun IsNameChar(cp: U32) -> Bool {
 
 @NoGC
 fun IsAsciiNameStart(b: U8) -> Bool {
-	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_' || b == b':'
+	ASCII_NAME_START_LUT[b as I64] != 0u8
 }
 
 @NoGC
 fun IsAsciiNameChar(b: U8) -> Bool {
-	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
-		b == b'_' || b == b':' || b == b'-' || b == b'.'
+	ASCII_NAME_CHAR_LUT[b as I64] != 0u8
 }
 
 /// Returns `true` for XML 1.0 whitespace bytes (`#x20`, `#x9`, `#xA`, `#xD`).
@@ -347,12 +464,120 @@ fun DecodeUtf8At(bytes: Slice[U8], pos: I64) -> Utf8Rune {
 	}
 }
 
+// SAFETY: caller guarantees `bp` is valid for `[0, n)` and `0 <= start <= n` with valid UTF-8.
+@NoGC
+unsafe fun ScanNamePtr(bp: *U8, start: I64, n: I64) -> I64 {
+	if start >= n {
+		return start
+	}
+	var p = start
+	// SAFETY: caller guarantees `bp` is valid for `[0, n)` and `start < n`.
+	unsafe {
+		let b0 = *(bp + start)
+		if b0 < 0x80 as U8 {
+			if ASCII_NAME_START_LUT[b0 as I64] == 0u8 {
+				return start
+			}
+			p = start + 1
+			for p < n {
+				let b = *(bp + p)
+				if b < 0x80 as U8 {
+					if ASCII_NAME_CHAR_LUT[b as I64] != 0u8 {
+						p += 1
+					} else {
+						return p
+					}
+				} else {
+					var cp: U32 = 0u32
+					var w: I64 = 1
+					if b < 0xE0 as U8 {
+						cp = (((b as U32) & 0x1Fu32) << 6u32) | ((*(bp + p + 1) as U32) & 0x3Fu32)
+						w = 2
+					} else if b < 0xF0 as U8 {
+						cp = (((b as U32) & 0x0Fu32) << 12u32) |
+							(((*(bp + p + 1) as U32) & 0x3Fu32) << 6u32) |
+							((*(bp + p + 2) as U32) & 0x3Fu32)
+						w = 3
+					} else {
+						cp = (((b as U32) & 0x07u32) << 18u32) |
+							(((*(bp + p + 1) as U32) & 0x3Fu32) << 12u32) |
+							(((*(bp + p + 2) as U32) & 0x3Fu32) << 6u32) |
+							((*(bp + p + 3) as U32) & 0x3Fu32)
+						w = 4
+					}
+					if IsNameChar(cp) {
+						p += w
+					} else {
+						return p
+					}
+				}
+			}
+			return p
+		}
+		var cp0: U32 = 0u32
+		var w0: I64 = 1
+		if b0 < 0xE0 as U8 {
+			cp0 = (((b0 as U32) & 0x1Fu32) << 6u32) | ((*(bp + start + 1) as U32) & 0x3Fu32)
+			w0 = 2
+		} else if b0 < 0xF0 as U8 {
+			cp0 = (((b0 as U32) & 0x0Fu32) << 12u32) |
+				(((*(bp + start + 1) as U32) & 0x3Fu32) << 6u32) |
+				((*(bp + start + 2) as U32) & 0x3Fu32)
+			w0 = 3
+		} else {
+			cp0 = (((b0 as U32) & 0x07u32) << 18u32) |
+				(((*(bp + start + 1) as U32) & 0x3Fu32) << 12u32) |
+				(((*(bp + start + 2) as U32) & 0x3Fu32) << 6u32) |
+				((*(bp + start + 3) as U32) & 0x3Fu32)
+			w0 = 4
+		}
+		if !IsNameStart(cp0) {
+			return start
+		}
+		p = start + w0
+		for p < n {
+			let b = *(bp + p)
+			if b < 0x80 as U8 {
+				if ASCII_NAME_CHAR_LUT[b as I64] != 0u8 {
+					p += 1
+				} else {
+					return p
+				}
+			} else {
+				var cp: U32 = 0u32
+				var w: I64 = 1
+				if b < 0xE0 as U8 {
+					cp = (((b as U32) & 0x1Fu32) << 6u32) | ((*(bp + p + 1) as U32) & 0x3Fu32)
+					w = 2
+				} else if b < 0xF0 as U8 {
+					cp = (((b as U32) & 0x0Fu32) << 12u32) |
+						(((*(bp + p + 1) as U32) & 0x3Fu32) << 6u32) |
+						((*(bp + p + 2) as U32) & 0x3Fu32)
+					w = 3
+				} else {
+					cp = (((b as U32) & 0x07u32) << 18u32) |
+						(((*(bp + p + 1) as U32) & 0x3Fu32) << 12u32) |
+						(((*(bp + p + 2) as U32) & 0x3Fu32) << 6u32) |
+						((*(bp + p + 3) as U32) & 0x3Fu32)
+					w = 4
+				}
+				if IsNameChar(cp) {
+					p += w
+				} else {
+					return p
+				}
+			}
+		}
+	}
+	p
+}
+
 /// Validates that `bytes` is strict UTF-8 containing only legal XML 1.0 characters.
 pub fun ValidateXmlBytes(bytes: Slice[U8]) -> Unit ! XmlError {
 	let n = bytes.Len()
 	var i: I64 = 0
 	fixed (bytes) {
-		// SAFETY: bytes is pinned via fixed; SkipPrintableAscii uses subtraction-form `n - i >= 8`.
+		// SAFETY: bytes is pinned via fixed; SkipPrintableAscii uses subtraction-form bounds.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
@@ -449,53 +674,14 @@ pub fun ScanName(bytes: Slice[U8], start: I64) -> I64 {
 	if start < 0 || start >= n {
 		return start
 	}
-	var p = start
+	var end = start
 	fixed (bytes) {
-		// SAFETY: bytes is pinned via fixed; p is always checked against n.
+		// SAFETY: bytes is pinned via fixed; start is in [0, n).
 		unsafe {
-			let bp = bytes.AsPtr()
-			let b0 = *(bp + start)
-			if b0 < 0x80 as U8 {
-				if !IsAsciiNameStart(b0) {
-					return start
-				}
-				p = start + 1
-				for p < n {
-					let b = *(bp + p)
-					if b < 0x80 as U8 {
-						if IsAsciiNameChar(b) {
-							p += 1
-						} else {
-							return p
-						}
-					} else {
-						let r = DecodeUtf8At(bytes, p)
-						if IsNameChar(r.code) {
-							p += r.width
-						} else {
-							return p
-						}
-					}
-				}
-				return p
-			}
+			end = ScanNamePtr(bytes.AsPtr(), start, n)
 		}
 	}
-	let first = DecodeUtf8At(bytes, p)
-	if !IsNameStart(first.code) {
-		return start
-	}
-	p += first.width
-	var scanning = true
-	for scanning && p < n {
-		let r = DecodeUtf8At(bytes, p)
-		if IsNameChar(r.code) {
-			p += r.width
-		} else {
-			scanning = false
-		}
-	}
-	p
+	end
 }
 
 /// Validates a non-empty XML 1.0 `Name` (single-pass ASCII fast path).
@@ -516,7 +702,7 @@ pub fun ValidateName(name: String) -> Unit ! XmlError {
 				for p < n {
 					let b = *(bp + p)
 					if b < 0x80 as U8 {
-						if !IsAsciiNameChar(b) {
+						if ASCII_NAME_CHAR_LUT[b as I64] == 0u8 {
 							if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 || b == 0xD as U8 {
 								return .Err(XmlError.InvalidName("invalid XML name character at byte " + p.ToString()))
 							}

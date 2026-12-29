@@ -1,7 +1,8 @@
 //! Pure-Lin, zero-dependency XML 1.0 toolkit:
 //! - `XmlReader`: pull-based event stream with zero whole-tree memory retention
+//! - `XmlSliceReader`: zero-alloc streaming `Slice[U8]` token reader
 //! - `XmlDoc`: flat-arena DOM with `I32` node/attribute indices
-//! - `XmlWriter`: strict-escaping writer with depth/attribute budgets
+//! - `XmlWriter`: strict-escaping writer with depth/attribute budgets and `*Into` buffer APIs
 //!
 //! Security iron rule: DTD handling and `<!ENTITY>` expansion are disabled by default.
 //! Any `<!DOCTYPE`, `<!ENTITY`, or non-predefined named entity reference returns
@@ -17,7 +18,22 @@ pub fun ParseWith(input: String, limits: XmlLimits) -> XmlDoc ! XmlError {
 	XmlDoc.ParseWith(input, limits)
 }
 
+/// Parses a complete XML document from raw UTF-8 bytes into a flat-arena DOM using default limits.
+pub fun ParseSlice(input: Slice[U8]) -> XmlDoc ! XmlError {
+	XmlDoc.ParseSliceWith(input, XmlLimits.Default())
+}
+
+/// Parses a complete XML document from raw UTF-8 bytes into a flat-arena DOM using explicit limits.
+pub fun ParseSliceWith(input: Slice[U8], limits: XmlLimits) -> XmlDoc ! XmlError {
+	XmlDoc.ParseSliceWith(input, limits)
+}
+
 /// Serializes a parsed or manually constructed DOM using default-style limits stored on the doc.
 pub fun ToXml(doc: XmlDoc) -> String ! XmlError {
 	doc.ToXml()
+}
+
+/// Serializes a parsed or manually constructed DOM into caller-supplied byte buffer `dst`, returning bytes appended.
+pub fun ToXmlInto(doc: XmlDoc, dst: List[U8]) -> I64 ! XmlError {
+	doc.ToXmlInto(dst)
 }

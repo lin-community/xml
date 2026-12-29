@@ -1,48 +1,120 @@
 //! Entity decoding, character-reference decoding, and XML line-ending normalization.
 
-fun NormalizeNewlines(bs: Slice[U8]) -> String {
+/// Normalizes CRLF and bare CR to LF inside `bs`.
+pub fun NormalizeNewlines(bs: Slice[U8]) -> String {
 	let n = bs.Len()
-	var hasCr = false
-	var i: I64 = 0
-	for i < n && !hasCr {
-		if bs[i] == b'\r' {
-			hasCr = true
-		}
-		i += 1
+	if n == 0 {
+		return ""
 	}
-	if !hasCr {
+	var firstCr = n
+	fixed (bs) {
+		// SAFETY: `bs` is pinned via `fixed`; `bs.AsPtr()` is valid for `[0, n)`.
+		unsafe {
+			firstCr = FindByteSimd(bs.AsPtr(), 0, n, b'\r')
+		}
+	}
+	if firstCr == n {
 		return String.FromBytes(bs)
 	}
-	let sb = StringBuilder.WithCapacity(n)
+	let out = List[U8].WithCapacity(n)
 	var segStart: I64 = 0
-	i = 0
+	var i = firstCr
 	for i < n {
-		if bs[i] == b'\r' {
-			if i > segStart {
-				sb.AppendSlice(bs[segStart..i])
-			}
-			sb.AppendByte(b'\n')
+		if i > segStart {
+			AppendRawBytes(out, bs, segStart, i)
+		}
+		out.Push(b'\n')
+		i += 1
+		if i < n && bs[i] == b'\n' {
 			i += 1
-			if i < n && bs[i] == b'\n' {
-				i += 1
+		}
+		segStart = i
+		if segStart >= n {
+			break
+		}
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `segStart` is in `[0, n)`.
+			unsafe {
+				i = FindByteSimd(bs.AsPtr(), segStart, n, b'\r')
 			}
-			segStart = i
-		} else {
-			i += 1
 		}
 	}
 	if segStart < n {
-		sb.AppendSlice(bs[segStart..n])
+		AppendRawBytes(out, bs, segStart, n)
 	}
-	sb.Build()
+	String.FromBytes(out.AsSlice())
 }
 
+/// Zero-copy newline normalization when `src[start..end]` contains no CR bytes.
+fun NormalizeNewlinesFromStr(src: String, start: I64, end: I64) -> String {
+	if start >= end {
+		return ""
+	}
+	let bs = src.Bytes()
+	var firstCr = end
+	fixed (bs) {
+		// SAFETY: `bs` is pinned via `fixed`; `[start, end)` is within `bs`.
+		unsafe {
+			firstCr = FindByteSimd(bs.AsPtr(), start, end, b'\r')
+		}
+	}
+	if firstCr == end {
+		return src[start..end]
+	}
+	NormalizeNewlines(bs[start..end])
+}
+
+/// Normalizes CRLF/CR into `dst` when `bs[start..end]` contains `\r`; returns `false` if no `\r` (caller uses zero-copy slice).
+fun NormalizeNewlinesToScratch(bs: Slice[U8], start: I64, end: I64, dst: List[U8]) -> Bool {
+	if start >= end {
+		return false
+	}
+	var firstCr = end
+	fixed (bs) {
+		// SAFETY: `bs` is pinned via `fixed`; `[start, end)` is within `bs`.
+		unsafe {
+			firstCr = FindByteSimd(bs.AsPtr(), start, end, b'\r')
+		}
+	}
+	if firstCr == end {
+		return false
+	}
+	dst.Clear()
+	dst.Reserve(end - start)
+	var segStart = start
+	var i = firstCr
+	for i < end {
+		if i > segStart {
+			AppendRawBytes(dst, bs, segStart, i)
+		}
+		dst.Push(b'\n')
+		i += 1
+		if i < end && bs[i] == b'\n' {
+			i += 1
+		}
+		segStart = i
+		if segStart >= end {
+			break
+		}
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `segStart` is in `[start, end)`.
+			unsafe {
+				i = FindByteSimd(bs.AsPtr(), segStart, end, b'\r')
+			}
+		}
+	}
+	if segStart < end {
+		AppendRawBytes(dst, bs, segStart, end)
+	}
+	true
+}
+
+@NoGC
 fun IsEntityNameByte(b: U8) -> Bool {
 	if b >= 0x80 as U8 {
 		return true
 	}
-	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
-		b == b'_' || b == b'-' || b == b'.' || b == b':'
+	ASCII_NAME_CHAR_LUT[b as I64] != 0u8
 }
 
 struct DecodedEntity {
@@ -56,7 +128,29 @@ fun DecodeEntityRef(bs: Slice[U8], start: I64) -> DecodedEntity ! XmlError {
 		return .Err(XmlError.InvalidSyntax("unterminated entity reference at byte " + start.ToString()))
 	}
 	let b1 = bs[start + 1]
-	if b1 == b'#' {
+	// Fast direct byte checks for the 5 XML 1.0 predefined entities.
+	if b1 == b'a' {
+		if start + 4 < n && bs[start + 2] == b'm' && bs[start + 3] == b'p' && bs[start + 4] == b';' {
+			return .Ok(DecodedEntity{ cp: b'&' as U32; next: start + 5 })
+		}
+		if start + 5 < n && bs[start + 2] == b'p' && bs[start + 3] == b'o' &&
+				bs[start + 4] == b's' && bs[start + 5] == b';' {
+			return .Ok(DecodedEntity{ cp: b'\'' as U32; next: start + 6 })
+		}
+	} else if b1 == b'l' {
+		if start + 3 < n && bs[start + 2] == b't' && bs[start + 3] == b';' {
+			return .Ok(DecodedEntity{ cp: b'<' as U32; next: start + 4 })
+		}
+	} else if b1 == b'g' {
+		if start + 3 < n && bs[start + 2] == b't' && bs[start + 3] == b';' {
+			return .Ok(DecodedEntity{ cp: b'>' as U32; next: start + 4 })
+		}
+	} else if b1 == b'q' {
+		if start + 5 < n && bs[start + 2] == b'u' && bs[start + 3] == b'o' &&
+				bs[start + 4] == b't' && bs[start + 5] == b';' {
+			return .Ok(DecodedEntity{ cp: b'"' as U32; next: start + 6 })
+		}
+	} else if b1 == b'#' {
 		var i = start + 2
 		if i >= n {
 			return .Err(XmlError.InvalidSyntax("unterminated character reference at byte " + start.ToString()))
@@ -101,21 +195,6 @@ fun DecodeEntityRef(bs: Slice[U8], start: I64) -> DecodedEntity ! XmlError {
 			return .Err(XmlError.InvalidCharacter("character reference U+" + cp.ToString() + " is not allowed in XML 1.0"))
 		}
 		return .Ok(DecodedEntity{ cp: cp; next: i + 1 })
-	}
-	if MatchesLiteral(bs, start, "&lt;") {
-		return .Ok(DecodedEntity{ cp: b'<' as U32; next: start + 4 })
-	}
-	if MatchesLiteral(bs, start, "&gt;") {
-		return .Ok(DecodedEntity{ cp: b'>' as U32; next: start + 4 })
-	}
-	if MatchesLiteral(bs, start, "&amp;") {
-		return .Ok(DecodedEntity{ cp: b'&' as U32; next: start + 5 })
-	}
-	if MatchesLiteral(bs, start, "&apos;") {
-		return .Ok(DecodedEntity{ cp: b'\'' as U32; next: start + 6 })
-	}
-	if MatchesLiteral(bs, start, "&quot;") {
-		return .Ok(DecodedEntity{ cp: b'"' as U32; next: start + 6 })
 	}
 	var i = start + 1
 	var nameLen: I64 = 0

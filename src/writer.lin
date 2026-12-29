@@ -1,12 +1,18 @@
 //! Strict-escaping XML 1.0 writer with element-depth and attribute-count budgets.
+//! Uses `core.simd.U8x16` single-pass validate-and-escape into `List[U8]`.
 
-fun AppendEscapedText(var sb: StringBuilder, s: String) {
+import core.mem
+
+fun AppendEscapedTextToList(dst: List[U8], s: String) {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
+	if n == 0 {
+		return
+	}
 	var segStart: I64 = 0
 	var i: I64 = 0
 	fixed (bytes) {
-		// SAFETY: bytes is pinned via fixed; SkipTextEscape8 uses subtraction-form `n - i >= 8`.
+		// SAFETY: bytes is pinned via fixed; SkipTextEscape8 uses subtraction-form `n - i >= 16`.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
@@ -20,27 +26,27 @@ fun AppendEscapedText(var sb: StringBuilder, s: String) {
 				let b = *(bp + i)
 				if b == b'&' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&amp;")
+					AppendRawStr(dst, "&amp;")
 					segStart = i + 1
 				} else if b == b'<' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&lt;")
+					AppendRawStr(dst, "&lt;")
 					segStart = i + 1
 				} else if b == b'>' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&gt;")
+					AppendRawStr(dst, "&gt;")
 					segStart = i + 1
 				} else if b == b'\r' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&#13;")
+					AppendRawStr(dst, "&#13;")
 					segStart = i + 1
 				}
 				i += 1
@@ -48,17 +54,20 @@ fun AppendEscapedText(var sb: StringBuilder, s: String) {
 		}
 	}
 	if segStart < n {
-		sb.AppendSlice(bytes[segStart..n])
+		AppendRawBytes(dst, bytes, segStart, n)
 	}
 }
 
-fun AppendEscapedAttribute(var sb: StringBuilder, s: String) {
+fun AppendEscapedAttributeToList(dst: List[U8], s: String) {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
+	if n == 0 {
+		return
+	}
 	var segStart: I64 = 0
 	var i: I64 = 0
 	fixed (bytes) {
-		// SAFETY: bytes is pinned via fixed; SkipAttrPlain8 uses subtraction-form `n - i >= 8`.
+		// SAFETY: bytes is pinned via fixed; SkipAttrPlain8 uses subtraction-form `n - i >= 16`.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
@@ -72,51 +81,51 @@ fun AppendEscapedAttribute(var sb: StringBuilder, s: String) {
 				let b = *(bp + i)
 				if b == b'&' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&amp;")
+					AppendRawStr(dst, "&amp;")
 					segStart = i + 1
 				} else if b == b'<' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&lt;")
+					AppendRawStr(dst, "&lt;")
 					segStart = i + 1
 				} else if b == b'>' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&gt;")
+					AppendRawStr(dst, "&gt;")
 					segStart = i + 1
 				} else if b == b'"' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&quot;")
+					AppendRawStr(dst, "&quot;")
 					segStart = i + 1
 				} else if b == b'\'' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&apos;")
+					AppendRawStr(dst, "&apos;")
 					segStart = i + 1
 				} else if b == b'\t' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&#9;")
+					AppendRawStr(dst, "&#9;")
 					segStart = i + 1
 				} else if b == b'\n' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&#10;")
+					AppendRawStr(dst, "&#10;")
 					segStart = i + 1
 				} else if b == b'\r' {
 					if i > segStart {
-						sb.AppendSlice(bytes[segStart..i])
+						AppendRawBytes(dst, bytes, segStart, i)
 					}
-					sb.Append("&#13;")
+					AppendRawStr(dst, "&#13;")
 					segStart = i + 1
 				}
 				i += 1
@@ -124,8 +133,343 @@ fun AppendEscapedAttribute(var sb: StringBuilder, s: String) {
 		}
 	}
 	if segStart < n {
-		sb.AppendSlice(bytes[segStart..n])
+		AppendRawBytes(dst, bytes, segStart, n)
 	}
+}
+
+/// Single-pass SIMD XML 1.0 validation and text escaping directly into `dst`.
+/// Rolls back `dst` on error.
+fun AppendValidatedEscapedTextToList(dst: List[U8], s: String) -> I64 ! XmlError {
+	let startLen = dst.Len()
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	dst.Reserve(n)
+	var segStart: I64 = 0
+	var i: I64 = 0
+	var needSlowUtf8 = false
+	var badCharByte: U8 = 0u8
+	var badCharPos: I64 = -1
+	var fastAllPlain = false
+	fixed (dst, bytes) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `startLen + n`; both buffers pinned via `fixed`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextSafePrintable8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b >= 0x80 as U8 {
+					needSlowUtf8 = true
+					break
+				}
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+					break
+				}
+				if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 {
+					i += 1
+				} else {
+					badCharByte = b
+					badCharPos = i
+					break
+				}
+			}
+			if i == n && !needSlowUtf8 && badCharPos < 0 {
+				let dp = dst.AsPtr() + startLen
+				if n <= 16 {
+					var k = 0
+					for k < n {
+						*(dp + k) = *(bp + k)
+						k += 1
+					}
+				} else {
+					mem.Copy(dp, bp, n)
+				}
+				dst.SetLen(startLen + n)
+				fastAllPlain = true
+			}
+		}
+	}
+	if fastAllPlain {
+		return .Ok(n)
+	}
+	if badCharPos >= 0 {
+		return .Err(XmlError.InvalidCharacter("character U+" + (badCharByte as U32).ToString() + " is not allowed in XML 1.0 at byte " + badCharPos.ToString()))
+	}
+	if !needSlowUtf8 {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed`; `SkipTextSafePrintable8` uses subtraction-form bounds.
+			unsafe {
+				let bp = bytes.AsPtr()
+				for i < n {
+					let fastEnd = SkipTextSafePrintable8(bp, i, n)
+					if fastEnd > i {
+						i = fastEnd
+						if i >= n {
+							break
+						}
+					}
+					let b = *(bp + i)
+					if b >= 0x80 as U8 {
+						needSlowUtf8 = true
+						break
+					}
+					if b == b'&' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&amp;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'<' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&lt;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'>' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&gt;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'\r' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&#13;")
+						segStart = i + 1
+						i += 1
+					} else if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 {
+						i += 1
+					} else {
+						badCharByte = b
+						badCharPos = i
+						break
+					}
+				}
+			}
+		}
+	}
+	if badCharPos >= 0 {
+		// SAFETY: `startLen <= dst.Len()`; truncating restores `dst` on error.
+		unsafe {
+			dst.SetLen(startLen)
+		}
+		return .Err(XmlError.InvalidCharacter("character U+" + (badCharByte as U32).ToString() + " is not allowed in XML 1.0 at byte " + badCharPos.ToString()))
+	}
+	if needSlowUtf8 {
+		match ValidateXmlBytes(bytes[i..n]) {
+			.Ok(_) => {}
+			.Err(e) => {
+				// SAFETY: `startLen <= dst.Len()`; truncating restores `dst` on error.
+				unsafe {
+					dst.SetLen(startLen)
+				}
+				return .Err(e)
+			}
+		}
+		if i > segStart {
+			AppendRawBytes(dst, bytes, segStart, i)
+		}
+		AppendEscapedTextToList(dst, s[i..n])
+		return .Ok(dst.Len() - startLen)
+	}
+	if segStart < n {
+		AppendRawBytes(dst, bytes, segStart, n)
+	}
+	.Ok(dst.Len() - startLen)
+}
+
+/// Single-pass SIMD XML 1.0 validation and attribute escaping directly into `dst`.
+/// Rolls back `dst` on error.
+fun AppendValidatedEscapedAttrToList(dst: List[U8], s: String) -> I64 ! XmlError {
+	let startLen = dst.Len()
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	dst.Reserve(n)
+	var segStart: I64 = 0
+	var i: I64 = 0
+	var needSlowUtf8 = false
+	var badCharByte: U8 = 0u8
+	var badCharPos: I64 = -1
+	var fastAllPlain = false
+	fixed (dst, bytes) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `startLen + n`; both buffers pinned via `fixed`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipAttrPlain8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b >= 0x80 as U8 {
+					needSlowUtf8 = true
+					break
+				}
+				if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' ||
+						b == b'\t' || b == b'\n' || b == b'\r' {
+					break
+				}
+				if b >= 0x20 as U8 {
+					i += 1
+				} else {
+					badCharByte = b
+					badCharPos = i
+					break
+				}
+			}
+			if i == n && !needSlowUtf8 && badCharPos < 0 {
+				let dp = dst.AsPtr() + startLen
+				if n <= 16 {
+					var k = 0
+					for k < n {
+						*(dp + k) = *(bp + k)
+						k += 1
+					}
+				} else {
+					mem.Copy(dp, bp, n)
+				}
+				dst.SetLen(startLen + n)
+				fastAllPlain = true
+			}
+		}
+	}
+	if fastAllPlain {
+		return .Ok(n)
+	}
+	if badCharPos >= 0 {
+		return .Err(XmlError.InvalidCharacter("character U+" + (badCharByte as U32).ToString() + " is not allowed in XML 1.0 at byte " + badCharPos.ToString()))
+	}
+	if !needSlowUtf8 {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed`; `SkipAttrPlain8` uses subtraction-form bounds.
+			unsafe {
+				let bp = bytes.AsPtr()
+				for i < n {
+					let fastEnd = SkipAttrPlain8(bp, i, n)
+					if fastEnd > i {
+						i = fastEnd
+						if i >= n {
+							break
+						}
+					}
+					let b = *(bp + i)
+					if b >= 0x80 as U8 {
+						needSlowUtf8 = true
+						break
+					}
+					if b == b'&' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&amp;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'<' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&lt;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'>' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&gt;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'"' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&quot;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'\'' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&apos;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'\t' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&#9;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'\n' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&#10;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'\r' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&#13;")
+						segStart = i + 1
+						i += 1
+					} else if b >= 0x20 as U8 {
+						i += 1
+					} else {
+						badCharByte = b
+						badCharPos = i
+						break
+					}
+				}
+			}
+		}
+	}
+	if badCharPos >= 0 {
+		// SAFETY: `startLen <= dst.Len()`; truncating restores `dst` on error.
+		unsafe {
+			dst.SetLen(startLen)
+		}
+		return .Err(XmlError.InvalidCharacter("character U+" + (badCharByte as U32).ToString() + " is not allowed in XML 1.0 at byte " + badCharPos.ToString()))
+	}
+	if needSlowUtf8 {
+		match ValidateXmlBytes(bytes[i..n]) {
+			.Ok(_) => {}
+			.Err(e) => {
+				// SAFETY: `startLen <= dst.Len()`; truncating restores `dst` on error.
+				unsafe {
+					dst.SetLen(startLen)
+				}
+				return .Err(e)
+			}
+		}
+		if i > segStart {
+			AppendRawBytes(dst, bytes, segStart, i)
+		}
+		AppendEscapedAttributeToList(dst, s[i..n])
+		return .Ok(dst.Len() - startLen)
+	}
+	if segStart < n {
+		AppendRawBytes(dst, bytes, segStart, n)
+	}
+	.Ok(dst.Len() - startLen)
 }
 
 /// Single-pass XML 1.0 validation and escaped-text length measurement.
@@ -136,7 +480,7 @@ fun ValidateAndMeasureText(s: String) -> I64 ! XmlError {
 	var needSlow = false
 	var i: I64 = 0
 	fixed (bytes) {
-		// SAFETY: bytes is pinned via fixed; SkipTextSafePrintable8 uses subtraction-form `n - i >= 8`.
+		// SAFETY: bytes is pinned via fixed; SkipTextSafePrintable8 uses subtraction-form bounds.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
@@ -181,7 +525,7 @@ fun ValidateAndMeasureAttr(s: String) -> I64 ! XmlError {
 	var needSlow = false
 	var i: I64 = 0
 	fixed (bytes) {
-		// SAFETY: bytes is pinned via fixed; SkipAttrPlain8 uses subtraction-form `n - i >= 8`.
+		// SAFETY: bytes is pinned via fixed; SkipAttrPlain8 uses subtraction-form bounds.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
@@ -284,15 +628,25 @@ fun EscapedAttributeLength(s: String) -> I64 {
 	outLen
 }
 
+/// Escapes `s` for XML element text directly into `dst`, returning bytes appended (rolls back `dst` on error).
+pub fun EscapeTextInto(s: String, dst: List[U8]) -> I64 ! XmlError {
+	AppendValidatedEscapedTextToList(dst, s)
+}
+
+/// Escapes `s` for a double-quoted XML attribute value directly into `dst`, returning bytes appended (rolls back `dst` on error).
+pub fun EscapeAttributeValueInto(s: String, dst: List[U8]) -> I64 ! XmlError {
+	AppendValidatedEscapedAttrToList(dst, s)
+}
+
 /// Escapes `s` for XML element text (strictly validates UTF-8 and XML 1.0 characters first).
 pub fun EscapeText(s: String) -> String ! XmlError {
 	let outLen = try ValidateAndMeasureText(s)
 	if outLen == s.Len() {
 		return .Ok(s)
 	}
-	var sb = StringBuilder.WithCapacity(outLen)
-	AppendEscapedText(var sb, s)
-	.Ok(sb.Build())
+	let dst = List[U8].WithCapacity(outLen)
+	AppendEscapedTextToList(dst, s)
+	.Ok(String.FromBytes(dst.AsSlice()))
 }
 
 /// Escapes `s` for a double-quoted XML attribute value (including tab/LF/CR as numeric refs).
@@ -301,14 +655,15 @@ pub fun EscapeAttributeValue(s: String) -> String ! XmlError {
 	if outLen == s.Len() {
 		return .Ok(s)
 	}
-	var sb = StringBuilder.WithCapacity(outLen)
-	AppendEscapedAttribute(var sb, s)
-	.Ok(sb.Build())
+	let dst = List[U8].WithCapacity(outLen)
+	AppendEscapedAttributeToList(dst, s)
+	.Ok(String.FromBytes(dst.AsSlice()))
 }
 
 /// Streaming XML 1.0 writer with strict escaping, Name validation, and resource budgets.
 pub struct XmlWriter {
-	sb: StringBuilder
+	buf: List[U8] = []
+	startLen: I64 = 0
 	stack: List[String]
 	limits: XmlLimits
 	rootSeen: Bool
@@ -324,7 +679,8 @@ def XmlWriter {
 	/// Creates a writer with explicit resource limits.
 	pub fun NewWith(limits: XmlLimits) -> XmlWriter {
 		XmlWriter{
-			sb: StringBuilder.WithCapacity(256)
+			buf: List[U8].WithCapacity(256)
+			startLen: 0
 			stack: List[String].WithCapacity(16)
 			limits: limits
 			rootSeen: false
@@ -332,11 +688,39 @@ def XmlWriter {
 		}
 	}
 
+	fun NewInto(dst: List[U8], limits: XmlLimits) -> XmlWriter {
+		XmlWriter{
+			buf: dst
+			startLen: dst.Len()
+			stack: List[String].WithCapacity(16)
+			limits: limits
+			rootSeen: false
+			rootClosed: false
+		}
+	}
+
+	fun WrittenLen(self) -> I64 {
+		self.buf.Len() - self.startLen
+	}
+
+	fun RollbackTo(var self, mark: I64) {
+		if mark < self.buf.Len() {
+			// SAFETY: `mark <= self.buf.Len()`; truncating restores writer buffer state on error.
+			unsafe {
+				self.buf.SetLen(mark)
+			}
+		}
+	}
+
+	fun RollbackToStart(var self) {
+		self.RollbackTo(self.startLen)
+	}
+
 	fun EnsureOutputBudget(self, extra: I64) -> Unit ! XmlError {
 		if !self.limits.IsValid() {
 			return .Err(XmlError.InvalidLimits("XML limits must be non-negative"))
 		}
-		if extra < 0 || self.sb.Len() > self.limits.maxBytes - extra {
+		if extra < 0 || self.WrittenLen() > self.limits.maxBytes - extra {
 			return .Err(XmlError.LimitExceeded("writer output exceeds maxBytes limit (" + self.limits.maxBytes.ToString() + ")"))
 		}
 		.Ok(.())
@@ -349,7 +733,7 @@ def XmlWriter {
 
 	/// Writes an XML declaration. Must be called before any other writer output.
 	pub fun WriteDeclaration(var self, version: String, encoding: String, standalone: String) -> Unit ! XmlError {
-		if self.sb.Len() > 0 {
+		if self.WrittenLen() > 0 {
 			return .Err(XmlError.InvalidSyntax("XML declaration must be written before any content"))
 		}
 		if version != "1.0" {
@@ -377,20 +761,20 @@ def XmlWriter {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		self.sb.Append("<?xml version=\"")
-		self.sb.Append(version)
-		self.sb.Append("\"")
+		AppendRawStr(self.buf, "<?xml version=\"")
+		AppendRawStr(self.buf, version)
+		self.buf.Push(b'"')
 		if encoding.Len() > 0 {
-			self.sb.Append(" encoding=\"")
-			self.sb.Append(encoding)
-			self.sb.Append("\"")
+			AppendRawStr(self.buf, " encoding=\"")
+			AppendRawStr(self.buf, encoding)
+			self.buf.Push(b'"')
 		}
 		if standalone.Len() > 0 {
-			self.sb.Append(" standalone=\"")
-			self.sb.Append(standalone)
-			self.sb.Append("\"")
+			AppendRawStr(self.buf, " standalone=\"")
+			AppendRawStr(self.buf, standalone)
+			self.buf.Push(b'"')
 		}
-		self.sb.Append("?>")
+		AppendRawStr(self.buf, "?>")
 		.Ok(.())
 	}
 
@@ -412,52 +796,72 @@ def XmlWriter {
 		if attrs.Len() > self.limits.maxAttributes {
 			return .Err(XmlError.LimitExceeded("element exceeds maxAttributes limit (" + self.limits.maxAttributes.ToString() + ")"))
 		}
-		var tagLen: I64 = 3 + name.Len()
+		let mark = self.buf.Len()
+		let closeBytes: I64 = if selfClosing { 2 } else { 1 }
+		match self.EnsureOutputBudget(1 + name.Len() + closeBytes) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		self.buf.Push(b'<')
+		AppendRawStr(self.buf, name)
 		var i: I64 = 0
 		for i < attrs.Len() {
 			let a = attrs[i]
 			match ValidateName(a.name) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(e)
-			}
-			let escLen = match ValidateAndMeasureAttr(a.value) {
-				.Ok(v) => v
-				.Err(e) => return .Err(e)
+				.Err(e) => {
+					self.RollbackTo(mark)
+					return .Err(e)
+				}
 			}
 			var j: I64 = 0
 			for j < i {
 				if attrs[j].name == a.name {
+					self.RollbackTo(mark)
 					return .Err(XmlError.DuplicateAttribute("duplicate attribute \"" + LabelName(a.name) + "\""))
 				}
 				j += 1
 			}
-			tagLen += 4 + a.name.Len() + escLen
-			i += 1
-		}
-		match self.EnsureOutputBudget(tagLen) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(e)
-		}
-		self.sb.Append("<")
-		self.sb.Append(name)
-		i = 0
-		for i < attrs.Len() {
-			let a = attrs[i]
-			self.sb.Append(" ")
-			self.sb.Append(a.name)
-			self.sb.Append("=\"")
-			AppendEscapedAttribute(var self.sb, a.value)
-			self.sb.Append("\"")
+			let remBudget = self.limits.maxBytes - self.WrittenLen() - closeBytes
+			let attrOverhead = 4 + a.name.Len()
+			if attrOverhead + a.value.Len() > remBudget {
+				// Validate attribute value first so invalid characters take precedence over LimitExceeded.
+				match ValidateAndMeasureAttr(a.value) {
+					.Ok(_) => {
+						self.RollbackTo(mark)
+						return .Err(XmlError.LimitExceeded("writer output exceeds maxBytes limit (" + self.limits.maxBytes.ToString() + ")"))
+					}
+					.Err(e) => {
+						self.RollbackTo(mark)
+						return .Err(e)
+					}
+				}
+			}
+			self.buf.Push(b' ')
+			AppendRawStr(self.buf, a.name)
+			AppendRawStr(self.buf, "=\"")
+			match AppendValidatedEscapedAttrToList(self.buf, a.value) {
+				.Ok(_) => {}
+				.Err(e) => {
+					self.RollbackTo(mark)
+					return .Err(e)
+				}
+			}
+			self.buf.Push(b'"')
+			if self.WrittenLen() + closeBytes > self.limits.maxBytes {
+				self.RollbackTo(mark)
+				return .Err(XmlError.LimitExceeded("writer output exceeds maxBytes limit (" + self.limits.maxBytes.ToString() + ")"))
+			}
 			i += 1
 		}
 		if selfClosing {
-			self.sb.Append("/>")
+			AppendRawStr(self.buf, "/>")
 			if self.stack.Len() == 0 {
 				self.rootSeen = true
 				self.rootClosed = true
 			}
 		} else {
-			self.sb.Append(">")
+			self.buf.Push(b'>')
 			if self.stack.Len() == 0 {
 				self.rootSeen = true
 			}
@@ -512,9 +916,9 @@ def XmlWriter {
 			.Some(v) => v
 			.None => return .Err(XmlError.MismatchedTag("unexpected end element: no open element"))
 		}
-		self.sb.Append("</")
-		self.sb.Append(name)
-		self.sb.Append(">")
+		AppendRawStr(self.buf, "</")
+		AppendRawStr(self.buf, name)
+		self.buf.Push(b'>')
 		if self.stack.Len() == 0 {
 			self.rootClosed = true
 		}
@@ -523,6 +927,10 @@ def XmlWriter {
 
 	/// Closes the currently open element after checking its name matches `name`.
 	pub fun EndElementNamed(var self, name: String) -> Unit ! XmlError {
+		if self.stack.Len() > 0 && self.stack[self.stack.Len() - 1] == name {
+			// `name` already matched a validated start element name on `self.stack`.
+			return self.EndElement()
+		}
 		match ValidateName(name) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
@@ -542,18 +950,24 @@ def XmlWriter {
 		if self.stack.Len() == 0 {
 			return .Err(XmlError.InvalidSyntax("text is not allowed outside the root element"))
 		}
-		let escLen = match ValidateAndMeasureText(text) {
-			.Ok(v) => v
-			.Err(e) => return .Err(e)
+		if !self.limits.IsValid() {
+			return .Err(XmlError.InvalidLimits("XML limits must be non-negative"))
 		}
-		match self.EnsureOutputBudget(escLen) {
+		let remBudget = self.limits.maxBytes - self.WrittenLen()
+		if text.Len() > remBudget {
+			match ValidateAndMeasureText(text) {
+				.Ok(_) => return .Err(XmlError.LimitExceeded("writer output exceeds maxBytes limit (" + self.limits.maxBytes.ToString() + ")"))
+				.Err(e) => return .Err(e)
+			}
+		}
+		let mark = self.buf.Len()
+		match AppendValidatedEscapedTextToList(self.buf, text) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		if escLen == text.Len() {
-			AppendRawSlice(var self.sb, text.Bytes())
-		} else {
-			AppendEscapedText(var self.sb, text)
+		if self.WrittenLen() > self.limits.maxBytes {
+			self.RollbackTo(mark)
+			return .Err(XmlError.LimitExceeded("writer output exceeds maxBytes limit (" + self.limits.maxBytes.ToString() + ")"))
 		}
 		.Ok(.())
 	}
@@ -568,20 +982,36 @@ def XmlWriter {
 			.Err(e) => return .Err(e)
 		}
 		let bytes = text.Bytes()
-		var i: I64 = 0
-		for i + 2 < bytes.Len() {
-			if bytes[i] == b']' && bytes[i + 1] == b']' && bytes[i + 2] == b'>' {
-				return .Err(XmlError.InvalidSyntax("CDATA content must not contain ']]>'"))
+		let n = bytes.Len()
+		var bad = false
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed`; `SkipNotRBracket8` uses subtraction-form bounds.
+			unsafe {
+				let bp = bytes.AsPtr()
+				var i: I64 = 0
+				for i + 2 < n {
+					i = SkipNotRBracket8(bp, i, n)
+					if i + 2 >= n {
+						break
+					}
+					if *(bp + i + 1) == b']' && *(bp + i + 2) == b'>' {
+						bad = true
+						break
+					}
+					i += 1
+				}
 			}
-			i += 1
+		}
+		if bad {
+			return .Err(XmlError.InvalidSyntax("CDATA content must not contain ']]>'"))
 		}
 		match self.EnsureOutputBudget(12 + text.Len()) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		self.sb.Append("<![CDATA[")
-		AppendRawSlice(var self.sb, bytes)
-		self.sb.Append("]]>")
+		AppendRawStr(self.buf, "<![CDATA[")
+		AppendRawBytes(self.buf, bytes, 0, n)
+		AppendRawStr(self.buf, "]]>")
 		.Ok(.())
 	}
 
@@ -592,23 +1022,39 @@ def XmlWriter {
 			.Err(e) => return .Err(e)
 		}
 		let bytes = text.Bytes()
-		if bytes.Len() > 0 && bytes[bytes.Len() - 1] == b'-' {
+		let n = bytes.Len()
+		if n > 0 && bytes[n - 1] == b'-' {
 			return .Err(XmlError.InvalidSyntax("comment content must not end with '-'"))
 		}
-		var i: I64 = 0
-		for i + 1 < bytes.Len() {
-			if bytes[i] == b'-' && bytes[i + 1] == b'-' {
-				return .Err(XmlError.InvalidSyntax("comment content must not contain '--'"))
+		var bad = false
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed`; `SkipNotDash8` uses subtraction-form bounds.
+			unsafe {
+				let bp = bytes.AsPtr()
+				var i: I64 = 0
+				for i + 1 < n {
+					i = SkipNotDash8(bp, i, n)
+					if i + 1 >= n {
+						break
+					}
+					if *(bp + i + 1) == b'-' {
+						bad = true
+						break
+					}
+					i += 1
+				}
 			}
-			i += 1
+		}
+		if bad {
+			return .Err(XmlError.InvalidSyntax("comment content must not contain '--'"))
 		}
 		match self.EnsureOutputBudget(7 + text.Len()) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		self.sb.Append("<!--")
-		AppendRawSlice(var self.sb, bytes)
-		self.sb.Append("-->")
+		AppendRawStr(self.buf, "<!--")
+		AppendRawBytes(self.buf, bytes, 0, n)
+		AppendRawStr(self.buf, "-->")
 		.Ok(.())
 	}
 
@@ -626,37 +1072,53 @@ def XmlWriter {
 			.Err(e) => return .Err(e)
 		}
 		let db = data.Bytes()
-		var i: I64 = 0
-		for i + 1 < db.Len() {
-			if db[i] == b'?' && db[i + 1] == b'>' {
-				return .Err(XmlError.InvalidSyntax("processing instruction data must not contain '?>'"))
+		let dn = db.Len()
+		var bad = false
+		fixed (db) {
+			// SAFETY: `db` is pinned via `fixed`; `FindByteSimd` stays within `[0, dn]`.
+			unsafe {
+				let bp = db.AsPtr()
+				var i: I64 = 0
+				for i + 1 < dn {
+					i = FindByteSimd(bp, i, dn, b'?')
+					if i + 1 >= dn {
+						break
+					}
+					if *(bp + i + 1) == b'>' {
+						bad = true
+						break
+					}
+					i += 1
+				}
 			}
-			i += 1
+		}
+		if bad {
+			return .Err(XmlError.InvalidSyntax("processing instruction data must not contain '?>'"))
 		}
 		var piLen: I64 = 4 + target.Len()
-		if data.Len() > 0 {
-			piLen += 1 + data.Len()
+		if dn > 0 {
+			piLen += 1 + dn
 		}
 		match self.EnsureOutputBudget(piLen) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		self.sb.Append("<?")
-		self.sb.Append(target)
-		if data.Len() > 0 {
-			self.sb.Append(" ")
-			AppendRawSlice(var self.sb, db)
+		AppendRawStr(self.buf, "<?")
+		AppendRawStr(self.buf, target)
+		if dn > 0 {
+			self.buf.Push(b' ')
+			AppendRawBytes(self.buf, db, 0, dn)
 		}
-		self.sb.Append("?>")
+		AppendRawStr(self.buf, "?>")
 		.Ok(.())
 	}
 
-	/// Builds the final XML string after verifying the root element is fully closed.
-	pub fun Finish(self) -> String ! XmlError {
+	fun VerifyFinished(self) -> I64 ! XmlError {
 		if !self.limits.IsValid() {
 			return .Err(XmlError.InvalidLimits("XML limits must be non-negative"))
 		}
-		if self.sb.Len() > self.limits.maxBytes {
+		let written = self.WrittenLen()
+		if written > self.limits.maxBytes {
 			return .Err(XmlError.LimitExceeded("writer output exceeds maxBytes limit (" + self.limits.maxBytes.ToString() + ")"))
 		}
 		if self.stack.Len() > 0 {
@@ -668,13 +1130,19 @@ def XmlWriter {
 		if !self.rootClosed {
 			return .Err(XmlError.InvalidSyntax("root element is not closed"))
 		}
-		.Ok(self.sb.Build())
+		.Ok(written)
 	}
-}
 
-fun AppendRawSlice(var sb: StringBuilder, bytes: Slice[U8]) {
-	if bytes.Len() == 0 {
-		return
+	/// Verifies the document is complete and appends the serialized UTF-8 XML bytes into `dst`, returning bytes appended.
+	pub fun WriteInto(self, dst: List[U8]) -> I64 ! XmlError {
+		let written = try self.VerifyFinished()
+		AppendRawBytes(dst, self.buf.AsSlice(), self.startLen, self.buf.Len())
+		.Ok(written)
 	}
-	sb.AppendSlice(bytes)
+
+	/// Builds the final XML string after verifying the root element is fully closed.
+	pub fun Finish(self) -> String ! XmlError {
+		_ = try self.VerifyFinished()
+		.Ok(String.FromBytes(self.buf.AsSlice()[self.startLen..self.buf.Len()]))
+	}
 }

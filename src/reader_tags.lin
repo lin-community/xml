@@ -1,5 +1,7 @@
 //! Element, comment, CDATA, and processing-instruction parsing methods for `XmlReader`.
 
+import core.mem
+
 def XmlReader {
 	fun ParseMarkup(var self) -> XmlEvent ! XmlError {
 		let bs = self.src.Bytes()
@@ -46,25 +48,24 @@ def XmlReader {
 		let contentStart = p
 		var contentEnd = p
 		var found = false
+		var badDashPos: I64 = -1
 		fixed (bs) {
-			// SAFETY: bs is pinned via fixed; SkipNotDash8 uses subtraction-form `n - p >= 8`.
+			// SAFETY: bs is pinned via fixed; SkipNotDash8 uses subtraction-form `n - p >= 16`.
 			unsafe {
 				let bp = bs.AsPtr()
 				for !found && p < n {
-					let fastEnd = SkipNotDash8(bp, p, n)
-					if fastEnd > p {
-						p = fastEnd
-						if p >= n {
-							break
-						}
+					p = SkipNotDash8(bp, p, n)
+					if p >= n {
+						break
 					}
-					if *(bp + p) == b'-' && n - p >= 2 && *(bp + p + 1) == b'-' {
+					if n - p >= 2 && *(bp + p + 1) == b'-' {
 						if n - p >= 3 && *(bp + p + 2) == b'>' {
 							contentEnd = p
 							p += 3
 							found = true
 						} else {
-							return .Err(self.Fail(.InvalidSyntax, "comment content must not contain '--' at byte " + p.ToString()))
+							badDashPos = p
+							break
 						}
 					} else {
 						p += 1
@@ -72,11 +73,14 @@ def XmlReader {
 				}
 			}
 		}
+		if badDashPos >= 0 {
+			return .Err(self.Fail(.InvalidSyntax, "comment content must not contain '--' at byte " + badDashPos.ToString()))
+		}
 		if !found {
 			return .Err(self.Fail(.UnexpectedEof, "unterminated comment"))
 		}
 		self.pos = p
-		.Ok(.Comment(NormalizeNewlines(bs[contentStart..contentEnd])))
+		.Ok(.Comment(NormalizeNewlinesFromStr(self.src, contentStart, contentEnd)))
 	}
 
 	fun ParseCdata(var self) -> XmlEvent ! XmlError {
@@ -90,18 +94,15 @@ def XmlReader {
 		var contentEnd = p
 		var found = false
 		fixed (bs) {
-			// SAFETY: bs is pinned via fixed; SkipNotRBracket8 uses subtraction-form `n - p >= 8`.
+			// SAFETY: bs is pinned via fixed; SkipNotRBracket8 uses subtraction-form `n - p >= 16`.
 			unsafe {
 				let bp = bs.AsPtr()
 				for !found && p < n {
-					let fastEnd = SkipNotRBracket8(bp, p, n)
-					if fastEnd > p {
-						p = fastEnd
-						if p >= n {
-							break
-						}
+					p = SkipNotRBracket8(bp, p, n)
+					if p >= n {
+						break
 					}
-					if *(bp + p) == b']' && n - p >= 3 && *(bp + p + 1) == b']' && *(bp + p + 2) == b'>' {
+					if n - p >= 3 && *(bp + p + 1) == b']' && *(bp + p + 2) == b'>' {
 						contentEnd = p
 						p += 3
 						found = true
@@ -115,7 +116,7 @@ def XmlReader {
 			return .Err(self.Fail(.UnexpectedEof, "unterminated CDATA section"))
 		}
 		self.pos = p
-		.Ok(.Cdata(NormalizeNewlines(bs[contentStart..contentEnd])))
+		.Ok(.Cdata(NormalizeNewlinesFromStr(self.src, contentStart, contentEnd)))
 	}
 
 	fun ParseProcessingInstruction(var self) -> XmlEvent ! XmlError {
@@ -127,7 +128,7 @@ def XmlReader {
 		if nameEnd == nameStart {
 			return .Err(self.Fail(.InvalidName, "invalid processing instruction target at byte " + p.ToString()))
 		}
-		let target = self.InternName(bs, nameStart, nameEnd)
+		let target = self.src[nameStart..nameEnd]
 		if AsciiEqualIgnoreCase(target, "xml") {
 			return .Err(self.Fail(.InvalidSyntax, #"processing instruction target "xml" is reserved"#))
 		}
@@ -151,19 +152,29 @@ def XmlReader {
 			let dataStart = p
 			var dataEnd = p
 			var found = false
-			for !found && p < n {
-				if bs[p] == b'?' && p + 1 < n && bs[p + 1] == b'>' {
-					dataEnd = p
-					p += 2
-					found = true
-				} else {
-					p += 1
+			fixed (bs) {
+				// SAFETY: bs is pinned via fixed; `p` stays within `[0, n]`.
+				unsafe {
+					let bp = bs.AsPtr()
+					for !found && p < n {
+						p = FindByteSimd(bp, p, n, b'?')
+						if p >= n {
+							break
+						}
+						if p + 1 < n && *(bp + p + 1) == b'>' {
+							dataEnd = p
+							p += 2
+							found = true
+						} else {
+							p += 1
+						}
+					}
 				}
 			}
 			if !found {
 				return .Err(self.Fail(.UnexpectedEof, "unterminated processing instruction"))
 			}
-			data = NormalizeNewlines(bs[dataStart..dataEnd])
+			data = NormalizeNewlinesFromStr(self.src, dataStart, dataEnd)
 		}
 		self.pos = p
 		.Ok(.ProcessingInstruction{ target: target; data: data })
@@ -172,33 +183,64 @@ def XmlReader {
 	fun ParseEndTag(var self) -> XmlEvent ! XmlError {
 		let bs = self.src.Bytes()
 		let n = bs.Len()
-		var p = self.pos + 2
-		let nameStart = p
-		let nameEnd = ScanName(bs, p)
-		if nameEnd == nameStart {
-			return .Err(self.Fail(.InvalidName, "invalid end tag name at byte " + p.ToString()))
+		let nameStart = self.pos + 2
+		var nameEnd = nameStart
+		var p = nameStart
+		var errCode: I64 = 0 // 1=invalid name, 2=eof, 3=expected '>'
+		fixed (bs) {
+			// SAFETY: bs is pinned via fixed; `nameStart <= n`.
+			unsafe {
+				let bp = bs.AsPtr()
+				nameEnd = ScanNamePtr(bp, nameStart, n)
+				if nameEnd == nameStart {
+					errCode = 1
+				} else {
+					p = nameEnd
+					for p < n && IsXmlSpace(*(bp + p)) {
+						p += 1
+					}
+					if p >= n {
+						errCode = 2
+					} else if *(bp + p) != b'>' {
+						errCode = 3
+					} else {
+						p += 1
+					}
+				}
+			}
 		}
-		let name = self.InternName(bs, nameStart, nameEnd)
-		p = nameEnd
-		for p < n && IsXmlSpace(bs[p]) {
-			p += 1
+		if errCode == 1 {
+			return .Err(self.Fail(.InvalidName, "invalid end tag name at byte " + nameStart.ToString()))
 		}
-		if p >= n {
+		if errCode == 2 {
+			let name = self.src[nameStart..nameEnd]
 			return .Err(self.Fail(.UnexpectedEof, "unterminated end tag </" + LabelName(name) + ">"))
 		}
-		if bs[p] != b'>' {
+		if errCode == 3 {
+			let name = self.src[nameStart..nameEnd]
 			return .Err(self.Fail(
 				.InvalidSyntax,
 				"expected '>' to close end tag </" + LabelName(name) + "> at byte " + p.ToString(),
 			))
 		}
-		p += 1
 		self.pos = p
 		if self.stack.Len() == 0 {
+			let name = self.src[nameStart..nameEnd]
 			return .Err(self.Fail(.MismatchedTag, "unexpected closing tag </" + LabelName(name) + ">"))
 		}
 		let expected = self.stack[self.stack.Len() - 1]
-		if expected != name {
+		let nameLen = nameEnd - nameStart
+		var matched = false
+		if expected.Len() == nameLen {
+			fixed (bs, expected) {
+				// SAFETY: both `bs` and `expected` are pinned; `nameLen == expected.Len()` and `[nameStart, nameEnd)` is in bounds.
+				unsafe {
+					matched = mem.Equal(expected.AsPtr(), bs.AsPtr() + nameStart, nameLen)
+				}
+			}
+		}
+		if !matched {
+			let name = self.src[nameStart..nameEnd]
 			return .Err(self.Fail(
 				.MismatchedTag,
 				"mismatched closing tag: expected </" + LabelName(expected) + "> but found </" + LabelName(name) + ">",
@@ -209,7 +251,7 @@ def XmlReader {
 		if self.depth == 0 {
 			self.rootClosed = true
 		}
-		.Ok(.EndElement(name))
+		.Ok(.EndElement(expected))
 	}
 
 	fun ParseStartTag(var self) -> XmlEvent ! XmlError {
@@ -218,18 +260,23 @@ def XmlReader {
 		}
 		let bs = self.src.Bytes()
 		let n = bs.Len()
-		var p = self.pos + 1
-		let nameStart = p
-		let nameEnd = ScanName(bs, p)
-		if nameEnd == nameStart {
-			return .Err(self.Fail(.InvalidName, "invalid element name at byte " + p.ToString()))
+		let nameStart = self.pos + 1
+		var p = nameStart
+		fixed (bs) {
+			// SAFETY: bs is pinned via fixed; `nameStart <= n`.
+			unsafe {
+				p = ScanNamePtr(bs.AsPtr(), nameStart, n)
+			}
 		}
-		let name = self.InternName(bs, nameStart, nameEnd)
-		p = nameEnd
-		var attrs: List[XmlAttribute] = []
-		if self.reuseAttributes {
+		if p == nameStart {
+			return .Err(self.Fail(.InvalidName, "invalid element name at byte " + nameStart.ToString()))
+		}
+		let name = self.src[nameStart..p]
+		let attrs: List[XmlAttribute] = if self.reuseAttributes {
 			self.attrBuffer.Clear()
-			attrs = self.attrBuffer
+			self.attrBuffer
+		} else {
+			[]
 		}
 		var selfClosed = false
 		var tagDone = false
@@ -267,148 +314,166 @@ def XmlReader {
 					))
 				}
 				let anStart = p
-				let anEnd = ScanName(bs, p)
-				if anEnd == anStart {
-					return .Err(self.Fail(.InvalidName, "invalid attribute name at byte " + p.ToString()))
-				}
-				let aname = self.InternName(bs, anStart, anEnd)
-				p = anEnd
-				for p < n && IsXmlSpace(bs[p]) {
-					p += 1
-				}
-				if p >= n {
-					return .Err(self.Fail(.UnexpectedEof, "unterminated attribute in start tag <" + LabelName(name) + ">"))
-				}
-				if bs[p] != b'=' {
-					return .Err(self.Fail(
-						.InvalidSyntax,
-						"expected '=' after attribute name \"" + LabelName(aname) + "\" at byte " + p.ToString(),
-					))
-				}
-				p += 1
-				for p < n && IsXmlSpace(bs[p]) {
-					p += 1
-				}
-				if p >= n {
-					return .Err(self.Fail(.UnexpectedEof, "missing attribute value for \"" + LabelName(aname) + "\""))
-				}
-				let q = bs[p]
-				if q != b'"' && q != b'\'' {
-					return .Err(self.Fail(
-						.InvalidAttribute,
-						"attribute value for \"" + LabelName(aname) + "\" must be quoted at byte " + p.ToString(),
-					))
-				}
-				p += 1
-				var valEnd = p
+				var anEnd = anStart
+				var valStart: I64 = 0
+				var valEnd: I64 = 0
 				var simple = true
-				var valScanDone = false
+				var attrErr: I64 = 0 // 1=invalid name, 2=eof after name, 3=expected '=', 4=missing val, 5=unquoted, 6=unterminated val, 7=raw '<'
+				var errPos: I64 = p
 				fixed (bs) {
-					// SAFETY: bs is pinned via fixed; SkipAttrVal8 uses subtraction-form `n - valEnd >= 8`.
+					// SAFETY: bs is pinned via fixed; all pointer offsets are checked against `n`.
 					unsafe {
 						let bp = bs.AsPtr()
-						for !valScanDone {
-							let fastEnd = SkipAttrVal8(bp, valEnd, n, q)
-							if fastEnd > valEnd {
-								valEnd = fastEnd
+						anEnd = ScanNamePtr(bp, anStart, n)
+						if anEnd == anStart {
+							attrErr = 1
+							errPos = anStart
+						} else {
+							var q = anEnd
+							for q < n && IsXmlSpace(*(bp + q)) {
+								q += 1
 							}
-							if valEnd >= n {
-								return .Err(self.Fail(
-									.UnexpectedEof,
-									"unterminated attribute value for \"" + LabelName(aname) + "\"",
-								))
-							}
-							let c = *(bp + valEnd)
-							if c == q {
-								valScanDone = true
-							} else if c == b'<' {
-								return .Err(self.Fail(
-									.InvalidAttribute,
-									"raw '<' is not allowed in attribute value at byte " + valEnd.ToString(),
-								))
-							} else if c == b'&' || c == b'\r' || c == b'\n' || c == b'\t' {
-								simple = false
-								valEnd += 1
+							if q >= n {
+								attrErr = 2
+							} else if *(bp + q) != b'=' {
+								attrErr = 3
+								errPos = q
 							} else {
-								valEnd += 1
+								q += 1
+								for q < n && IsXmlSpace(*(bp + q)) {
+									q += 1
+								}
+								if q >= n {
+									attrErr = 4
+								} else {
+									let quote = *(bp + q)
+									if quote != b'"' && quote != b'\'' {
+										attrErr = 5
+										errPos = q
+									} else {
+										q += 1
+										valStart = q
+										valEnd = q
+										var valScanDone = false
+										for !valScanDone {
+											let fastEnd = SkipAttrVal8(bp, valEnd, n, quote)
+											if fastEnd > valEnd {
+												valEnd = fastEnd
+											}
+											if valEnd >= n {
+												attrErr = 6
+												valScanDone = true
+											} else {
+												let c = *(bp + valEnd)
+												if c == quote {
+													valScanDone = true
+												} else if c == b'<' {
+													attrErr = 7
+													errPos = valEnd
+													valScanDone = true
+												} else if c == b'&' || c == b'\r' || c == b'\n' || c == b'\t' {
+													simple = false
+													valEnd += 1
+												} else {
+													valEnd += 1
+												}
+											}
+										}
+									}
+								}
 							}
 						}
 					}
 				}
+				if attrErr == 1 {
+					return .Err(self.Fail(.InvalidName, "invalid attribute name at byte " + errPos.ToString()))
+				}
+				let aname = self.src[anStart..anEnd]
+				if attrErr == 2 {
+					return .Err(self.Fail(.UnexpectedEof, "unterminated attribute in start tag <" + LabelName(name) + ">"))
+				}
+				if attrErr == 3 {
+					return .Err(self.Fail(
+						.InvalidSyntax,
+						"expected '=' after attribute name \"" + LabelName(aname) + "\" at byte " + errPos.ToString(),
+					))
+				}
+				if attrErr == 4 {
+					return .Err(self.Fail(.UnexpectedEof, "missing attribute value for \"" + LabelName(aname) + "\""))
+				}
+				if attrErr == 5 {
+					return .Err(self.Fail(
+						.InvalidAttribute,
+						"attribute value for \"" + LabelName(aname) + "\" must be quoted at byte " + errPos.ToString(),
+					))
+				}
+				if attrErr == 6 {
+					return .Err(self.Fail(.UnexpectedEof, "unterminated attribute value for \"" + LabelName(aname) + "\""))
+				}
+				if attrErr == 7 {
+					return .Err(self.Fail(
+						.InvalidAttribute,
+						"raw '<' is not allowed in attribute value at byte " + errPos.ToString(),
+					))
+				}
 				let value: String = if simple {
-					String.FromBytes(bs[p..valEnd])
-				} else if valEnd - p <= 256 {
-					var buf: Array[U8, 256] = Array.Zero()
-					var outLen: I64 = 0
-					var qpos = p
-					for qpos < valEnd {
-						let c = bs[qpos]
-						if c == b'&' {
-							match DecodeEntityRef(bs[0..valEnd], qpos) {
-								.Ok(d) => {
-									outLen = PutCodepointToBuffer(var buf, outLen, d.cp)
-									qpos = d.next
-								}
-								.Err(e) => return .Err(self.Fail(e.kind, e.message))
-							}
-						} else if c == b'\r' {
-							buf[outLen] = b' '
-							outLen += 1
-							qpos += 1
-							if qpos < valEnd && bs[qpos] == b'\n' {
-								qpos += 1
-							}
-						} else if c == b'\n' || c == b'\t' {
-							buf[outLen] = b' '
-							outLen += 1
-							qpos += 1
-						} else {
-							buf[outLen] = c
-							outLen += 1
-							qpos += 1
-						}
-					}
-					let sl = buf.AsSlice()
-					String.FromBytes(sl[0..outLen])
+					self.src[valStart..valEnd]
 				} else {
-					var sb = StringBuilder.WithCapacity(valEnd - p)
-					var qpos = p
+					let out = self.textBuf
+					out.Clear()
+					out.Reserve(valEnd - valStart)
+					var segStart = valStart
+					var qpos = valStart
 					for qpos < valEnd {
 						let c = bs[qpos]
 						if c == b'&' {
+							if qpos > segStart {
+								AppendRawBytes(out, bs, segStart, qpos)
+							}
 							match DecodeEntityRef(bs[0..valEnd], qpos) {
 								.Ok(d) => {
-									AppendCodepoint(var sb, d.cp)
+									AppendCodepointToList(out, d.cp)
 									qpos = d.next
 								}
 								.Err(e) => return .Err(self.Fail(e.kind, e.message))
 							}
+							segStart = qpos
 						} else if c == b'\r' {
-							sb.AppendByte(b' ')
+							if qpos > segStart {
+								AppendRawBytes(out, bs, segStart, qpos)
+							}
+							out.Push(b' ')
 							qpos += 1
 							if qpos < valEnd && bs[qpos] == b'\n' {
 								qpos += 1
 							}
+							segStart = qpos
 						} else if c == b'\n' || c == b'\t' {
-							sb.AppendByte(b' ')
+							if qpos > segStart {
+								AppendRawBytes(out, bs, segStart, qpos)
+							}
+							out.Push(b' ')
 							qpos += 1
+							segStart = qpos
 						} else {
-							sb.AppendByte(c)
 							qpos += 1
 						}
 					}
-					sb.Build()
+					if valEnd > segStart {
+						AppendRawBytes(out, bs, segStart, valEnd)
+					}
+					String.FromBytes(out.AsSlice())
 				}
 				p = valEnd + 1
 				var dup = false
 				var k: I64 = 0
-				for k < attrs.Len() {
+				let attrCount = attrs.Len()
+				for k < attrCount {
 					if attrs[k].name == aname {
 						dup = true
-						k = attrs.Len()
-					} else {
-						k += 1
+						break
 					}
+					k += 1
 				}
 				if dup {
 					return .Err(self.Fail(.DuplicateAttribute, "duplicate attribute \"" + LabelName(aname) + "\""))

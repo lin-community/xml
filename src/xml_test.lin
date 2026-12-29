@@ -408,3 +408,270 @@ fun TestInvalidUtf8AndXmlControlCharacters(t: ^testing.Test) {
 	sb.AppendByte(0x9F as U8)
 	TestRejectMalformed(t, sb.Build(), .InvalidUtf8, "truncated UTF-8")
 }
+
+@Test
+fun TestXmlSliceReaderZeroAllocAndIntoApis(t: ^testing.Test) {
+	let sample = #"﻿<?xml version="1.0" encoding="UTF-8"?>"# +
+		"<!-- 0123456789abcdef_simd_comment_0123456789abcdef -->" +
+		"<catalog id=\"0123456789abcdef_plain\" label=\"Tom &amp; Jerry\t\r\n\">" +
+		"<?pi target-data 0123456789abcdef?>" +
+		"<item code=\"1\">0123456789abcdef &lt;ok&gt;\r\nline2</item>" + #"<empty a="1" b="2"/>"# +
+		"<raw><![CDATA[0123456789abcdef_raw_<tag>&amp;\r\nend]]></raw>" + "</catalog>"
+
+	// 1. ParseSlice & ToXmlInto & XmlWriter.WriteInto exact parity
+	let doc = match ParseSlice(sample.Bytes()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("ParseSlice failed: " + e.ToString())
+			XmlDoc.New()
+		}
+	}
+	let expectedXml = match doc.ToXml() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ToXml failed: " + e.ToString())
+			""
+		}
+	}
+	let outBuf: List[U8] = List[U8].WithCapacity(64)
+	outBuf.Push(b'!')
+	let written = match ToXmlInto(doc, outBuf) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("ToXmlInto failed: " + e.ToString())
+			0
+		}
+	}
+	t.Equal(written, expectedXml.Len())
+	t.Equal(String.FromBytes(outBuf.AsSlice()), "!" + expectedXml)
+
+	// XmlWriter.WriteInto
+	var w = XmlWriter.New()
+	match w.StartElement("r", [Attr("k", "a&b\"c")]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match w.WriteText("x < y > z") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match w.EndElement() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let wBuf: List[U8] = List[U8].WithCapacity(64)
+	let wn = match w.WriteInto(wBuf) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("WriteInto failed: " + e.ToString())
+			0
+		}
+	}
+	t.Equal(wn, String.FromBytes(wBuf.AsSlice()).Len())
+	t.Equal(String.FromBytes(wBuf.AsSlice()), #"<r k="a&amp;b&quot;c">x &lt; y &gt; z</r>"#)
+
+	// 2. EscapeTextInto & EscapeAttributeValueInto + error rollback
+	let escBuf: List[U8] = List[U8].WithCapacity(64)
+	escBuf.Push(b'>')
+	let plainLong = "0123456789abcdef0123456789abcdef_plain_ascii"
+	let en1 = match EscapeTextInto(plainLong, escBuf) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("EscapeTextInto plain failed: " + e.ToString())
+			0
+		}
+	}
+	t.Equal(en1, plainLong.Len())
+	t.Equal(String.FromBytes(escBuf.AsSlice()), ">" + plainLong)
+
+	let beforeErr = escBuf.Len()
+	match EscapeTextInto("0123456789abcdef\0bad", escBuf) {
+		.Ok(_) => t.Fail("expected EscapeTextInto to reject NUL")
+		.Err(e) => {
+			t.Equal(e.kind, XmlErrorKind.InvalidCharacter)
+			t.Equal(escBuf.Len(), beforeErr)
+		}
+	}
+	match EscapeAttributeValueInto("0123456789abcdef\x01bad", escBuf) {
+		.Ok(_) => t.Fail("expected EscapeAttributeValueInto to reject control char")
+		.Err(e) => {
+			t.Equal(e.kind, XmlErrorKind.InvalidCharacter)
+			t.Equal(escBuf.Len(), beforeErr)
+		}
+	}
+
+	let attrEscBuf: List[U8] = List[U8].WithCapacity(64)
+	let an = match EscapeAttributeValueInto("0123456789abcdef \"'\t\n\r&<>", attrEscBuf) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("EscapeAttributeValueInto failed: " + e.ToString())
+			0
+		}
+	}
+	let attrEscExpected = match EscapeAttributeValue("0123456789abcdef \"'\t\n\r&<>") {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	t.Equal(an, attrEscExpected.Len())
+	t.Equal(String.FromBytes(attrEscBuf.AsSlice()), attrEscExpected)
+
+	// 3. XmlSliceReader full token stream verification
+	var sr = XmlSliceReader.New(sample.Bytes())
+	var sawDecl = false
+	var sawComment = false
+	var sawPi = false
+	var sawCdata = false
+	var sawSelfClose = false
+	var startCount: I64 = 0
+	var endCount: I64 = 0
+	var attrCount: I64 = 0
+	var decodedLabel = ""
+	var decodedText = ""
+	var done = false
+	for !done {
+		let tok = match sr.Next() {
+			.Ok(tk) => tk
+			.Err(e) => {
+				t.Fail("XmlSliceReader failed: " + e.ToString())
+				done = true
+				continue
+			}
+		}
+		match tok.kind {
+			.XmlDecl => {
+				sawDecl = true
+			}
+			.Comment => {
+				sawComment = true
+				t.Equal(String.FromBytes(tok.value), " 0123456789abcdef_simd_comment_0123456789abcdef ")
+			}
+			.ProcessingInstruction => {
+				sawPi = true
+				t.Equal(String.FromBytes(tok.name), "pi")
+				t.Equal(String.FromBytes(tok.value), "target-data 0123456789abcdef")
+			}
+			.StartElement => {
+				startCount += 1
+			}
+			.Attribute => {
+				attrCount += 1
+				if String.FromBytes(tok.name) == "label" {
+					decodedLabel = String.FromBytes(tok.value)
+				}
+			}
+			.StartElementEnd => {
+				if tok.selfClosing {
+					sawSelfClose = true
+				}
+			}
+			.Text => {
+				decodedText = String.FromBytes(tok.value)
+			}
+			.Cdata => {
+				sawCdata = true
+				t.Equal(String.FromBytes(tok.value), "0123456789abcdef_raw_<tag>&amp;\nend")
+			}
+			.EndElement => {
+				endCount += 1
+			}
+			.Eof => {
+				done = true
+			}
+		}
+	}
+	t.Assert(sawDecl && sawComment && sawPi && sawCdata && sawSelfClose, "missing expected XmlSliceReader token kinds")
+	t.Equal(startCount, 4)
+	t.Equal(endCount, 4)
+	t.Equal(attrCount, 5)
+	t.Equal(decodedLabel, "Tom & Jerry  ")
+	t.Equal(decodedText, "0123456789abcdef <ok>\nline2")
+	t.Equal(sr.Depth(), 0)
+
+	// 4. Security fail-closed matrix on XmlSliceReader (XXE, Billion Laughs, malformed UTF-8, limits, mismatched tag)
+	let xxeCases: List[String] = [
+		#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><r>&xxe;</r>"#,
+		#"<!ENTITY lol "lol"><r>&lol;</r>"#,
+		"<r>&lol9;</r>",
+	]
+	for xc in xxeCases {
+		var xr = XmlSliceReader.New(xc.Bytes())
+		var gotErr = false
+		var steps = 0
+		for !gotErr && steps < 16 {
+			match xr.Next() {
+				.Ok(tk) => {
+					match tk.kind {
+						.Eof => break
+						_ => {}
+					}
+				}
+				.Err(e) => {
+					t.Equal(e.kind, XmlErrorKind.UnsupportedEntity)
+					gotErr = true
+				}
+			}
+			steps += 1
+		}
+		t.Assert(gotErr, "XmlSliceReader must reject XXE/entity bomb: " + xc)
+	}
+
+	// Malformed UTF-8 after 64-byte SIMD ASCII prefix
+	let pad = "<r>" + "a".Repeat(64)
+	let badUtf8: List[U8] = List[U8].WithCapacity(pad.Len() + 8)
+	for b in pad.Bytes() {
+		badUtf8.Push(b)
+	}
+	badUtf8.Push(0xED as U8)
+	badUtf8.Push(0xA0 as U8)
+	badUtf8.Push(0x80 as U8)
+	for b in "</r>".Bytes() {
+		badUtf8.Push(b)
+	}
+	var badReader = XmlSliceReader.New(badUtf8.AsSlice())
+	match badReader.Next() {
+		.Ok(_) => t.Fail("XmlSliceReader must reject UTF-8 surrogate after 64B SIMD prefix")
+		.Err(e) => t.Equal(e.kind, XmlErrorKind.InvalidUtf8)
+	}
+	match ParseSlice(badUtf8.AsSlice()) {
+		.Ok(_) => t.Fail("ParseSlice must reject UTF-8 surrogate")
+		.Err(e) => t.Equal(e.kind, XmlErrorKind.InvalidUtf8)
+	}
+
+	// Duplicate attribute & mismatched closing tag & depth limit on XmlSliceReader
+	var dupR = XmlSliceReader.New(#"<r a="1" a="2"/>"#.Bytes())
+	var dupErr = false
+	for !dupErr {
+		match dupR.Next() {
+			.Ok(tk) => match tk.kind {
+				.Eof => break
+				_ => {}
+			}
+			.Err(e) => {
+				t.Equal(e.kind, XmlErrorKind.DuplicateAttribute)
+				dupErr = true
+			}
+		}
+	}
+	t.Assert(dupErr, "XmlSliceReader must reject duplicate attributes")
+
+	var mmR = XmlSliceReader.New("<a></b>".Bytes())
+	var mmErr = false
+	for !mmErr {
+		match mmR.Next() {
+			.Ok(tk) => match tk.kind {
+				.Eof => break
+				_ => {}
+			}
+			.Err(e) => {
+				t.Equal(e.kind, XmlErrorKind.MismatchedTag)
+				mmErr = true
+			}
+		}
+	}
+	t.Assert(mmErr, "XmlSliceReader must reject mismatched tags")
+	// Sticky error invariant
+	match mmR.Next() {
+		.Ok(_) => t.Fail("XmlSliceReader error must remain sticky")
+		.Err(e) => t.Equal(e.kind, XmlErrorKind.MismatchedTag)
+	}
+}

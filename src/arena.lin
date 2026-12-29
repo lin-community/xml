@@ -64,23 +64,22 @@ fun NewXmlNode(kind: XmlNodeKind, name: String, value: String, parent: I32, firs
 }
 
 fun LinkChild(nodes: List[XmlNode], parent: I32, child: I32) {
-	var pnode = match nodes.Get(parent as I64) {
-		.Some(v) => v
-		.None => return
+	let pIdx = parent as I64
+	if pIdx < 0 || pIdx >= nodes.Len() {
+		return
 	}
+	var pnode = nodes[pIdx]
 	let last = pnode.lastChild
 	if last == NO_NODE {
 		pnode.firstChild = child
 	} else {
-		var lnode = match nodes.Get(last as I64) {
-			.Some(v) => v
-			.None => NewXmlNode(.Document, "", "", NO_NODE, NO_ATTR, 0 as I32)
-		}
+		let lIdx = last as I64
+		var lnode = nodes[lIdx]
 		lnode.nextSibling = child
-		nodes.Set(last as I64, lnode)
+		nodes.Set(lIdx, lnode)
 	}
 	pnode.lastChild = child
-	nodes.Set(parent as I64, pnode)
+	nodes.Set(pIdx, pnode)
 }
 
 fun AppendLeafNode(doc: XmlDoc, stack: List[I32], kind: XmlNodeKind, name: String, value: String) {
@@ -122,16 +121,36 @@ def XmlDoc {
 		XmlDoc.ParseWith(input, XmlLimits.Default())
 	}
 
+	/// Parses a complete XML document from raw UTF-8 bytes with default limits into a flat-arena DOM.
+	pub fun ParseSlice(input: Slice[U8]) -> XmlDoc ! XmlError {
+		XmlDoc.ParseSliceWith(input, XmlLimits.Default())
+	}
+
+	/// Parses a complete XML document from raw UTF-8 bytes with explicit limits into a flat-arena DOM.
+	pub fun ParseSliceWith(input: Slice[U8], limits: XmlLimits) -> XmlDoc ! XmlError {
+		if !limits.IsValid() {
+			return .Err(XmlError.InvalidLimits("XML limits must be non-negative"))
+		}
+		if input.Len() > limits.maxBytes {
+			return .Err(XmlError.LimitExceeded("input size " + input.Len().ToString() + " exceeds maxBytes limit " + limits.maxBytes.ToString()))
+		}
+		match ValidateXmlBytes(input) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		XmlDoc.ParseWith(String.FromBytes(input), limits)
+	}
+
 	/// Parses a complete XML document with explicit limits into a flat-arena DOM.
 	pub fun ParseWith(input: String, limits: XmlLimits) -> XmlDoc ! XmlError {
 		var reader = XmlReader.NewWith(input, limits)
-		var nodeCap = input.Len() / 48 + 4
-		if nodeCap > 16384 {
-			nodeCap = 16384
+		var nodeCap = input.Len() / 36 + 4
+		if nodeCap > 262144 {
+			nodeCap = 262144
 		}
-		var attrCap = input.Len() / 64 + 4
-		if attrCap > 16384 {
-			attrCap = 16384
+		var attrCap = input.Len() / 48 + 4
+		if attrCap > 262144 {
+			attrCap = 262144
 		}
 		let nodes = List[XmlNode].WithCapacity(nodeCap)
 		nodes.Push(NewXmlNode(.Document, "", "", NO_NODE, NO_ATTR, 0 as I32))
@@ -457,24 +476,44 @@ def XmlDoc {
 
 	/// Serializes this document (including declaration/comments/PIs) back to strict XML.
 	pub fun ToXml(self) -> String ! XmlError {
-		var w = XmlWriter.NewWith(self.limits)
+		let estCap = self.nodes.Len() * 28 + 64
+		let dst = List[U8].WithCapacity(estCap)
+		_ = try self.ToXmlInto(dst)
+		.Ok(String.FromBytes(dst.AsSlice()))
+	}
+
+	/// Serializes this document directly into caller-supplied byte buffer `dst`, returning bytes appended.
+	pub fun ToXmlInto(self, dst: List[U8]) -> I64 ! XmlError {
+		var w = XmlWriter.NewInto(dst, self.limits)
 		if self.hasDecl {
 			match w.WriteDeclaration(self.version, self.encoding, self.standalone) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(e)
+				.Err(e) => {
+					w.RollbackToStart()
+					return .Err(e)
+				}
 			}
 		}
 		let counter: List[I64] = [0 as I64]
-		let attrBuf: List[XmlAttribute] = []
+		let attrBuf: List[XmlAttribute] = List[XmlAttribute].WithCapacity(8)
 		var maxVisits = self.nodes.Len() * 2 + 16
 		if maxVisits < 64 {
 			maxVisits = 64
 		}
 		match SerializeNode(var w, self, DOC_NODE, counter, maxVisits, attrBuf) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(e)
+			.Err(e) => {
+				w.RollbackToStart()
+				return .Err(e)
+			}
 		}
-		w.Finish()
+		match w.VerifyFinished() {
+			.Ok(written) => .Ok(written)
+			.Err(e) => {
+				w.RollbackToStart()
+				.Err(e)
+			}
+		}
 	}
 }
 

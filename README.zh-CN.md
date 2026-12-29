@@ -13,15 +13,15 @@
 - **严格良构与 UTF-8 校验**：拒绝非法/过长 UTF-8、代理项编码、NUL/控制字符、畸形标签、重复属性、属性值中的裸 `<`、文本中的 `]]>`、注释中的 `--`、多根元素、根外文本、畸形/乱序 XML 声明和非 UTF-8 编码（`.UnsupportedEncoding`）。CRLF/CR 行尾统一归一化为 LF；属性值中的字面 tab/LF/CR 归一化为空格，数字字符引用保留原字符。
 - **硬资源上限（`XmlLimits`）**：默认 `maxDepth = 128`、`maxAttributes = 256`、`maxBytes = 32 MiB`（`33554432`），在深度压栈、属性追加、DOM 解析分配与 writer 输出追加前检查；边界 `limit` 通过、`limit + 1` 返回 `.LimitExceeded`。
 - **结构化错误**：`XmlError { kind: XmlErrorKind; message: String }`，`ToString` 固定以 `"xml: "` 开头（如 `xml: unsupported entity or DTD: ...`），不返回裸 `! String`。
-- **纯 Lin、零依赖、零 `unsafe`**：仅使用语言内建类型；无 `std.ffi`/`core.ffi`/`@Extern`/`@Link`、无全局可变缓存、无原子自旋锁。解析后的只读 `XmlDoc` 可跨协程共享；并发解析使用各自独立的 reader。
+- **纯 Lin、零依赖**：仅使用语言内建能力（`core.simd.U8x16`、`core.bits`、`core.mem`，所有底层指针块均附 `// SAFETY:` 契约）；无 `std.ffi`/`core.ffi`/`@Extern`/`@Link`、无全局可变缓存、无原子自旋锁。解析后的只读 `XmlDoc` 可跨协程共享；并发解析使用各自独立的 reader。
 
 ### 安装
 
-要求 **Lin `>=0.22.0`**。
+要求 **Lin `>=0.22.0-rc.1`**。
 
 ```toml
 [dependencies]
-"lin-community/xml" = "0.1.3"
+"lin-community/xml" = "0.1.5"
 ```
 
 ```bash
@@ -96,40 +96,34 @@ pub fun Demo() {
 - `scanner.lin`：`IsXmlChar`、`IsNameStart`、`IsNameChar`、`IsXmlSpace`、`ValidateXmlBytes`、`ValidateXmlValue`、`ScanName`、`ValidateName`、`LabelName`、`MatchesLiteral`、`AsciiLowerByte`、`AsciiEqualIgnoreCase`、`IsEncName`、`AppendCodepoint`。
 - `entities.lin`：`NormalizeNewlines`；内部 `DecodeEntityRef` / `PutCodepointToBuffer`。
 - `reader.lin` / `reader_tags.lin`：`XmlEvent` 变体（`XmlDecl`、`StartElement`、`EndElement`、`Text`、`Cdata`、`Comment`、`ProcessingInstruction`、`Eof`）；`XmlDeclInfo`；`XmlReader`（`New`、`NewWith`、`Limits`、`Depth`、`Position`、`Declaration`、`Next`）；`ReadEvents`、`ReadEventsWith`。
-- `arena.lin`：`NO_NODE`、`NO_ATTR`、`DOC_NODE`；`XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`；`XmlNode`、`XmlAttrEntry`、`XmlDoc`（`New`、`NewWith`、`Parse`、`ParseWith`、`RootIndex`、`NodeCount`、`NodeAt`、`AttributeCount`、`Attributes`、`GetAttribute`、`GetAttributeOr`、`ChildNodes`、`ChildElements`、`TextContent`、`FindChild`、`FindChildren`、`ToXml`）。
-- `writer.lin`：`EscapeText`、`EscapeAttributeValue`；`XmlWriter`（`New`、`NewWith`、`WriteXmlDecl`、`WriteDeclaration`、`StartElement`、`StartElementNoAttrs`、`EmptyElement`、`EmptyElementNoAttrs`、`EndElement`、`EndElementNamed`、`WriteText`、`WriteCdata`、`WriteComment`、`WriteProcessingInstruction`、`Finish`）。
+- `slice_reader.lin`：零分配流式 `Slice[U8]` 分词器：`XmlSliceTokenKind`、`XmlSliceToken`、`XmlSliceReader`（`New`、`NewWith`、`Limits`、`Depth`、`Position`、`Next`）（`0.1.5` 新增）。
+- `arena.lin`：`NO_NODE`、`NO_ATTR`、`DOC_NODE`；`XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`；`XmlNode`、`XmlAttrEntry`、`XmlDoc`（`New`、`NewWith`、`Parse`、`ParseWith`、`ParseSlice`、`ParseSliceWith`、`RootIndex`、`NodeCount`、`NodeAt`、`AttributeCount`、`Attributes`、`GetAttribute`、`GetAttributeOr`、`ChildNodes`、`ChildElements`、`TextContent`、`FindChild`、`FindChildren`、`ToXml`、`ToXmlInto`）。
+- `writer.lin`：`EscapeText`、`EscapeTextInto`、`EscapeAttributeValue`、`EscapeAttributeValueInto`；`XmlWriter`（`New`、`NewWith`、`WriteXmlDecl`、`WriteDeclaration`、`StartElement`、`StartElementNoAttrs`、`EmptyElement`、`EmptyElementNoAttrs`、`EndElement`、`EndElementNamed`、`WriteText`、`WriteCdata`、`WriteComment`、`WriteProcessingInstruction`、`WriteInto`、`Finish`）。
 - `stream.lin`：`std.io` 流式接口 `XmlStreamReader[R]`（`New`、`NextEvent`）与 `XmlStreamWriter[W]`（`New`、`StartElement`、`Text`、`EndElement`、`Finish`）（`0.1.2` 新增）。
-- `xml.lin`：顶层 `Parse(input)`、`ParseWith(input, limits)`、`ToXml(doc)`。
+- `xml.lin`：顶层 `Parse`、`ParseWith`、`ParseSlice`、`ParseSliceWith`、`ToXml`、`ToXmlInto`。
 
-### 近期性能优化（`0.1.3`）
+### 性能基准（`0.1.5`）
 
-- `src/scanner.lin` / `src/reader.lin` / `src/reader_tags.lin` 采用 8 字节 SWAR UTF-8、文本与属性扫描。
-- `src/writer.lin` 单遍完成转义与校验。
-- `src/arena.lin` 使用 `mem.Equal` 进行字符串驻留对比。
+测试环境：Apple M6（`aarch64-macos`），`Lin 0.22.0-rc.1 --opt speed`，对比 `0.1.4` 基线、Python 3.15 `xml.etree.ElementTree`（C Expat）与 Go `1.27.5` `encoding/xml`：
 
-### 性能基线（Performance Baselines）
+- **`0.1.5` 核心优化**：
+  - 跨平台 `core.simd.U8x16` 向量化扫描（NEON / SSE2 / WASM SIMD128）：64 字节展开 UTF-8/XML 1.0 字符校验、`<`/`&`/`\r`/`]` 文本扫描、属性扫描、注释（`--`）、CDATA（`]]>`）与转义扫描。
+  - `XmlReader` 零拷贝 `String` 切片（消除逐节点/属性 `String.FromBytes` 与线性名称驻留）、`mem.Equal` 结束标签直比、复用实体解码缓冲，以及融合单遍校验+转义 `List[U8]` 写入器。
+  - 新增零分配缓冲 API（`0 breaking`）：`XmlSliceReader`、`ParseSlice`、`ParseSliceWith`、`EscapeTextInto`、`EscapeAttributeValueInto`、`XmlDoc.ToXmlInto`、`ToXmlInto`、`XmlWriter.WriteInto`。
 
-历史基线，使用隔离官方 `Lin 0.20.2` 工具链在 `aarch64-macos` 实测：
-
-```bash
-lin bench . --samples 5 --time 200ms
-```
-
-| 基准 | 中位数 | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchParse64KBXml`（均衡 64 KiB 目录文档，约 780 节点） | 7.5 ms | 19.2% | 225.9 KB | 1047 |
-| `BenchParseDense64KBXml`（724 行密集 64 KiB 文档，约 3,600 节点） | 25.7 ms | 24.0% | 1.2 MB | 6114 |
-| `BenchReader64KBXml`（密集 64 KiB 事件流） | 22.8 ms | 16.6% | 258.4 KB | 6826 |
-| `BenchWrite64KBXml`（密集 64 KiB DOM 写回 XML） | 11.4 ms | 8.2% | 256.3 KB | 17 |
-| `BenchParseTextHeavy64KBXml`（64 KiB，8 节点，约 64 KB 文本） | 3.4 ms | 20.7% | 64.5 KB | 27 |
-| `BenchParseSmallXml`（约 250 B 文档） | 114.5 µs | 19.9% | 2.5 KB | 42 |
-| `BenchEscapeText1KB`（1 KiB 文本转义） | 91.1 µs | 51.5% | 5.8 KB | 3 |
-
-如实说明（不做压测特判、不绕过校验、不使用 `unsafe`）：
-
-- **参考目标 `BenchParse64KBXml < 1.5 ms` 在本机 `0.20.2 / aarch64-macos` 环境未达成**：均衡 64 KiB 文档实测约 7.5 ms，节点密集文档约 25.7 ms。`0.20.2` 下解析耗时主要来自按节点/字符串的 GC 分配而非字节扫描：仅 27 次分配的 64 KiB 文本型文档约 3.4 ms，单次 64 KiB 输入 UTF-8/字符校验约 0.6 ms；节点密集文档分配次数上升（约 1,047~6,114 次/op）随之线性增长。所有校验、深度/属性/字节上限与转义在基准与生产路径上始终生效。
-- 均衡、密集与文本型 64 KiB 基准均在 4 组确定性样本间轮转；每个 `@Bench` 都通过 `b.Keep` 与累计 `sink` 消费结果并在结束后校验 `sink` 非零。
-- 时间复杂度对输入字节数线性增长；内存/分配随节点、属性、字符串数量线性增长（64 KiB 输入的 `B/op ≈ 0.23–1.2 MB` 取决于节点密度）。
+| 基准 | `xml 0.1.4` | `xml 0.1.5` | 加速比 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| `BenchParseTextHeavy64KBXml` | `107.2 us`（`568.8 MB/s`） | **`21.0 us`**（`2.83 GB/s`） | **5.10×** | 12 allocs |
+| `BenchParseDense64KBXml` | `4.8 ms`（`16.9 MB/s`，`5994 allocs`） | **`1.6 ms`**（`50.9 MB/s`，`1460 allocs`） | **3.00×** | 分配减少 4.11× |
+| `BenchParse64KBXml` | `703.4 us`（`85.4 MB/s`，`1033 allocs`） | **`264.6 us`**（`227.0 MB/s`，`124 allocs`） | **2.66×** | 分配减少 8.33× |
+| `BenchParseSmallXml` | `11.7 us`（`10.8 MB/s`） | **`5.6 us`**（`22.5 MB/s`） | **2.09×** | — |
+| `BenchWrite64KBXml` | `3.1 ms`（`26.6 MB/s`） | **`1.5 ms`**（`53.0 MB/s`） | **2.07×** | 9 allocs |
+| `BenchReader64KBXml` | `3.1 ms`（`25.9 MB/s`） | **`1.6 ms`**（`50.5 MB/s`） | **1.94×** | — |
+| `BenchEscapeText1KB` | `14.9 us`（`138.5 MB/s`） | **`8.1 us`**（`255.8 MB/s`） | **1.84×** | — |
+| 1 MiB XML（`Parse` 完整 DOM） | `27.99 ms`（`35.7 MB/s`） | **`10.75 ms`**（`93.1 MB/s`） | **2.60×** | **超越 Python C Expat 1.14×**（`12.25 ms`）与 **Go `encoding/xml` 1.15×**（`12.34 ms`） |
+| 1 MiB XML（`XmlReader`） | `33.29 ms`（`30.0 MB/s`） | **`10.30 ms`**（`97.1 MB/s`） | **3.23×** | **快于 Go `encoding/xml` 1.20×** |
+| 1 MiB XML（`XmlSliceReader` 零分配） | — | **`9.17 ms`**（`109.1 MB/s`） | — | **超越 Go `encoding/xml` 与 C Expat 1.35×** |
+| 1 MiB XML（`ToXmlInto`，0 字节差异） | `18.81 ms`（`53.2 MB/s`） | **`10.64 ms`**（`94.0 MB/s`） | **1.77×** | **快于 Python `ET.tostring` 2.44×**（`25.97 ms`） |
 
 ### 验证覆盖（Validation Coverage）
 

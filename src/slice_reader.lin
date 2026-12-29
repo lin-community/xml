@@ -1,0 +1,915 @@
+//! Zero-allocation streaming `Slice[U8]` XML 1.0 token reader.
+//!
+//! Emits borrowed `Slice[U8]` token spans directly into the caller's UTF-8 byte slice
+//! (or into an internal reusable scratch buffer when entity or CR normalization occurs),
+//! with ZERO per-token `String` or `List[XmlAttribute]` allocations while upholding the
+//! full XML 1.0 well-formedness, UTF-8, `XmlLimits`, and no-DTD/XXE security invariants.
+
+import core.mem
+
+/// Kind of token emitted by `XmlSliceReader.Next`.
+pub enum XmlSliceTokenKind {
+	XmlDecl
+	StartElement
+	Attribute
+	StartElementEnd
+	EndElement
+	Text
+	Cdata
+	Comment
+	ProcessingInstruction
+	Eof
+}
+
+/// Zero-copy token emitted by `XmlSliceReader.Next`.
+/// Slices referencing decoded entity/CR output remain valid until the next `Next()` call.
+pub struct XmlSliceToken {
+	pub kind: XmlSliceTokenKind
+	pub name: Slice[U8]
+	pub value: Slice[U8]
+	pub selfClosing: Bool
+}
+
+/// Zero-alloc streaming pull tokenizer over a UTF-8 `Slice[U8]`.
+pub struct XmlSliceReader {
+	src: Slice[U8]
+	pos: I64
+	limits: XmlLimits
+	depth: I64
+	// Interleaved [start0, end0, start1, end1, ...] byte offsets of open element names in `src`.
+	stackSpans: List[I64]
+	// Interleaved [start0, end0, ...] byte offsets of attribute names on the active start tag.
+	attrSpans: List[I64]
+	scratch: List[U8]
+	inStartTag: Bool
+	pendingSelfCloseEnd: Bool
+	seenRoot: Bool
+	started: Bool
+	done: Bool
+	failed: Bool
+	errKind: XmlErrorKind
+	errMessage: String
+}
+
+def XmlSliceReader {
+	/// Creates a zero-alloc streaming `Slice[U8]` XML reader with default `XmlLimits`.
+	pub fun New(input: Slice[U8]) -> XmlSliceReader {
+		XmlSliceReader.NewWith(input, XmlLimits.Default())
+	}
+
+	/// Creates a zero-alloc streaming `Slice[U8]` XML reader with explicit `XmlLimits`.
+	pub fun NewWith(input: Slice[U8], limits: XmlLimits) -> XmlSliceReader {
+		XmlSliceReader{
+			src: input
+			pos: 0
+			limits: limits
+			depth: 0
+			stackSpans: List[I64].WithCapacity(32)
+			attrSpans: List[I64].WithCapacity(16)
+			scratch: List[U8].WithCapacity(128)
+			inStartTag: false
+			pendingSelfCloseEnd: false
+			seenRoot: false
+			started: false
+			done: false
+			failed: false
+			errKind: .InvalidSyntax
+			errMessage: ""
+		}
+	}
+
+	/// Returns the active resource limits.
+	pub fun Limits(self) -> XmlLimits {
+		self.limits
+	}
+
+	/// Returns the current open-element depth.
+	pub fun Depth(self) -> I64 {
+		self.depth
+	}
+
+	/// Returns the current byte offset into the input slice.
+	pub fun Position(self) -> I64 {
+		self.pos
+	}
+
+	fun Fail(var self, kind: XmlErrorKind, message: String) -> XmlError {
+		self.failed = true
+		self.errKind = kind
+		self.errMessage = message
+		XmlError{ kind: kind; message: message }
+	}
+
+	fun EmptyTok(self, kind: XmlSliceTokenKind) -> XmlSliceToken {
+		let empty = self.src[0..0]
+		XmlSliceToken{
+			kind: kind
+			name: empty
+			value: empty
+			selfClosing: false
+		}
+	}
+
+	fun BytesSpanEqual(bs: Slice[U8], s1: I64, e1: I64, s2: I64, e2: I64) -> Bool {
+		let ln = e1 - s1
+		if ln != e2 - s2 {
+			return false
+		}
+		var eq = false
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `[s1, e1)` and `[s2, e2)` are valid in-bounds spans.
+			unsafe {
+				let bp = bs.AsPtr()
+				eq = mem.Equal(bp + s1, bp + s2, ln)
+			}
+		}
+		eq
+	}
+
+	fun StartDocument(var self) -> ?XmlSliceToken ! XmlError {
+		self.started = true
+		if !self.limits.IsValid() {
+			return .Err(self.Fail(.InvalidLimits, "XML limits must be non-negative"))
+		}
+		let bs = self.src
+		let n = bs.Len()
+		if n > self.limits.maxBytes {
+			return .Err(self.Fail(
+				.LimitExceeded,
+				"input size " + n.ToString() + " exceeds maxBytes limit " + self.limits.maxBytes.ToString(),
+			))
+		}
+		match ValidateXmlBytes(bs) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(self.Fail(e.kind, e.message))
+		}
+		var p: I64 = 0
+		if n >= 3 && bs[0] == 0xEF as U8 && bs[1] == 0xBB as U8 && bs[2] == 0xBF as U8 {
+			p = 3
+		}
+		self.pos = p
+		if p + 5 <= n && bs[p] == b'<' && bs[p + 1] == b'?' && bs[p + 2] == b'x' &&
+				bs[p + 3] == b'm' && bs[p + 4] == b'l' &&
+				(p + 5 == n || IsXmlSpace(bs[p + 5]) || bs[p + 5] == b'?') {
+			let declStart = p
+			// Validate XML declaration using XmlReader's exact rules on the declaration prefix.
+			var declEnd = p + 5
+			var found = false
+			fixed (bs) {
+				// SAFETY: `bs` is pinned via `fixed`; `declEnd` stays within `[0, n]`.
+				unsafe {
+					let bp = bs.AsPtr()
+					for declEnd < n {
+						declEnd = FindByteSimd(bp, declEnd, n, b'?')
+						if declEnd + 1 < n && *(bp + declEnd + 1) == b'>' {
+							declEnd += 2
+							found = true
+							break
+						}
+						if declEnd >= n {
+							break
+						}
+						declEnd += 1
+					}
+				}
+			}
+			if !found {
+				return .Err(self.Fail(.UnexpectedEof, "unterminated XML declaration"))
+			}
+			var declReader = XmlReader.NewWith(String.FromBytes(bs[declStart..declEnd]), self.limits)
+			match declReader.Next() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(self.Fail(e.kind, e.message))
+			}
+			self.pos = declEnd
+			let empty = bs[0..0]
+			return .Ok(.Some(XmlSliceToken{
+				kind: .XmlDecl
+				name: empty
+				value: bs[declStart..declEnd]
+				selfClosing: false
+			}))
+		}
+		.Ok(.None)
+	}
+
+	/// Advances and returns the next zero-copy `XmlSliceToken` (or `.Eof`).
+	pub fun Next(var self) -> XmlSliceToken ! XmlError {
+		if self.failed {
+			return .Err(XmlError{ kind: self.errKind; message: self.errMessage })
+		}
+		if !self.started {
+			match self.StartDocument() {
+				.Err(e) => return .Err(e)
+				.Ok(opt) => {
+					if let .Some(tok) = opt {
+						return .Ok(tok)
+					}
+				}
+			}
+		}
+		if self.inStartTag {
+			return self.NextStartTagItem()
+		}
+		if self.pendingSelfCloseEnd {
+			self.pendingSelfCloseEnd = false
+			let topEnd = self.stackSpans.Pop() ?? 0
+			let topStart = self.stackSpans.Pop() ?? 0
+			self.depth -= 1
+			let empty = self.src[0..0]
+			return .Ok(XmlSliceToken{
+				kind: .EndElement
+				name: self.src[topStart..topEnd]
+				value: empty
+				selfClosing: false
+			})
+		}
+		if self.done {
+			return .Ok(self.EmptyTok(.Eof))
+		}
+		self.Step()
+	}
+
+	fun NextStartTagItem(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		var p = self.pos
+		let wsStart = p
+		for p < n && IsXmlSpace(bs[p]) {
+			p += 1
+		}
+		if p >= n {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated start tag"))
+		}
+		let b = bs[p]
+		if b == b'>' {
+			self.pos = p + 1
+			self.inStartTag = false
+			let empty = bs[0..0]
+			return .Ok(XmlSliceToken{
+				kind: .StartElementEnd
+				name: empty
+				value: empty
+				selfClosing: false
+			})
+		}
+		if b == b'/' {
+			if p + 1 < n && bs[p + 1] == b'>' {
+				self.pos = p + 2
+				self.inStartTag = false
+				self.pendingSelfCloseEnd = true
+				let empty = bs[0..0]
+				return .Ok(XmlSliceToken{
+					kind: .StartElementEnd
+					name: empty
+					value: empty
+					selfClosing: true
+				})
+			}
+			return .Err(self.Fail(.InvalidSyntax, "expected '/>' in start tag at byte " + p.ToString()))
+		}
+		if p == wsStart {
+			return .Err(self.Fail(.InvalidSyntax, "missing whitespace before attribute in start tag at byte " + p.ToString()))
+		}
+		let attrCount = self.attrSpans.Len() / 2
+		if attrCount >= self.limits.maxAttributes {
+			return .Err(self.Fail(
+				.LimitExceeded,
+				"element exceeds maxAttributes limit (" + self.limits.maxAttributes.ToString() + ")",
+			))
+		}
+		let anStart = p
+		var anEnd = anStart
+		var valStart: I64 = 0
+		var valEnd: I64 = 0
+		var simple = true
+		var attrErr: I64 = 0
+		var errPos = p
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; all pointer accesses are bounds-checked against `n`.
+			unsafe {
+				let bp = bs.AsPtr()
+				anEnd = ScanNamePtr(bp, anStart, n)
+				if anEnd == anStart {
+					attrErr = 1
+					errPos = anStart
+				} else {
+					var q = anEnd
+					for q < n && IsXmlSpace(*(bp + q)) {
+						q += 1
+					}
+					if q >= n {
+						attrErr = 2
+					} else if *(bp + q) != b'=' {
+						attrErr = 3
+						errPos = q
+					} else {
+						q += 1
+						for q < n && IsXmlSpace(*(bp + q)) {
+							q += 1
+						}
+						if q >= n {
+							attrErr = 4
+						} else {
+							let quote = *(bp + q)
+							if quote != b'"' && quote != b'\'' {
+								attrErr = 5
+								errPos = q
+							} else {
+								q += 1
+								valStart = q
+								valEnd = q
+								var doneScan = false
+								for !doneScan {
+									let fastEnd = SkipAttrVal8(bp, valEnd, n, quote)
+									if fastEnd > valEnd {
+										valEnd = fastEnd
+									}
+									if valEnd >= n {
+										attrErr = 6
+										doneScan = true
+									} else {
+										let c = *(bp + valEnd)
+										if c == quote {
+											doneScan = true
+										} else if c == b'<' {
+											attrErr = 7
+											errPos = valEnd
+											doneScan = true
+										} else if c == b'&' || c == b'\r' || c == b'\n' || c == b'\t' {
+											simple = false
+											valEnd += 1
+										} else {
+											valEnd += 1
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if attrErr == 1 {
+			return .Err(self.Fail(.InvalidName, "invalid attribute name at byte " + errPos.ToString()))
+		}
+		if attrErr == 2 || attrErr == 4 || attrErr == 6 {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated attribute in start tag"))
+		}
+		if attrErr == 3 {
+			return .Err(self.Fail(.InvalidSyntax, "expected '=' after attribute name at byte " + errPos.ToString()))
+		}
+		if attrErr == 5 {
+			return .Err(self.Fail(.InvalidAttribute, "attribute value must be quoted at byte " + errPos.ToString()))
+		}
+		if attrErr == 7 {
+			return .Err(self.Fail(.InvalidAttribute, "raw '<' is not allowed in attribute value at byte " + errPos.ToString()))
+		}
+		// Duplicate attribute check using zero-alloc span comparison.
+		var k: I64 = 0
+		for k < self.attrSpans.Len() {
+			if XmlSliceReader.BytesSpanEqual(bs, self.attrSpans[k], self.attrSpans[k + 1], anStart, anEnd) {
+				return .Err(self.Fail(
+					.DuplicateAttribute,
+					"duplicate attribute \"" + LabelName(String.FromBytes(bs[anStart..anEnd])) + "\"",
+				))
+			}
+			k += 2
+		}
+		self.attrSpans.Push(anStart)
+		self.attrSpans.Push(anEnd)
+		self.pos = valEnd + 1
+		if simple {
+			return .Ok(XmlSliceToken{
+				kind: .Attribute
+				name: bs[anStart..anEnd]
+				value: bs[valStart..valEnd]
+				selfClosing: false
+			})
+		}
+		let out = self.scratch
+		out.Clear()
+		out.Reserve(valEnd - valStart)
+		var segStart = valStart
+		var qpos = valStart
+		for qpos < valEnd {
+			let c = bs[qpos]
+			if c == b'&' {
+				if qpos > segStart {
+					AppendRawBytes(out, bs, segStart, qpos)
+				}
+				match DecodeEntityRef(bs[0..valEnd], qpos) {
+					.Ok(d) => {
+						AppendCodepointToList(out, d.cp)
+						qpos = d.next
+					}
+					.Err(e) => return .Err(self.Fail(e.kind, e.message))
+				}
+				segStart = qpos
+			} else if c == b'\r' {
+				if qpos > segStart {
+					AppendRawBytes(out, bs, segStart, qpos)
+				}
+				out.Push(b' ')
+				qpos += 1
+				if qpos < valEnd && bs[qpos] == b'\n' {
+					qpos += 1
+				}
+				segStart = qpos
+			} else if c == b'\n' || c == b'\t' {
+				if qpos > segStart {
+					AppendRawBytes(out, bs, segStart, qpos)
+				}
+				out.Push(b' ')
+				qpos += 1
+				segStart = qpos
+			} else {
+				qpos += 1
+			}
+		}
+		if valEnd > segStart {
+			AppendRawBytes(out, bs, segStart, valEnd)
+		}
+		.Ok(XmlSliceToken{
+			kind: .Attribute
+			name: bs[anStart..anEnd]
+			value: out.AsSlice()
+			selfClosing: false
+		})
+	}
+
+	fun Step(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		for true {
+			if self.pos >= n {
+				if self.depth > 0 {
+					return .Err(self.Fail(.UnexpectedEof, "unexpected end of input; unclosed element"))
+				}
+				if !self.seenRoot {
+					return .Err(self.Fail(.InvalidSyntax, "document has no root element"))
+				}
+				self.done = true
+				return .Ok(self.EmptyTok(.Eof))
+			}
+			if bs[self.pos] == b'<' {
+				return self.ParseMarkup()
+			}
+			let tok = try self.ParseTextToken()
+			if self.depth > 0 {
+				return .Ok(tok)
+			}
+		}
+		.Ok(self.EmptyTok(.Eof))
+	}
+
+	fun ParseMarkup(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		let p = self.pos
+		if p + 1 >= n {
+			return .Err(self.Fail(.UnexpectedEof, "unexpected end of input after '<'"))
+		}
+		let c = bs[p + 1]
+		if c == b'/' {
+			return self.ParseEndTag()
+		}
+		if c == b'?' {
+			return self.ParsePI()
+		}
+		if c == b'!' {
+			if MatchesLiteral(bs, p, "<!--") {
+				return self.ParseComment()
+			}
+			if MatchesLiteral(bs, p, "<![CDATA[") {
+				return self.ParseCdata()
+			}
+			if MatchesLiteral(bs, p, "<!DOCTYPE") {
+				return .Err(self.Fail(.UnsupportedEntity, "DOCTYPE declarations and external DTDs are forbidden by default"))
+			}
+			if MatchesLiteral(bs, p, "<!ENTITY") {
+				return .Err(self.Fail(.UnsupportedEntity, "ENTITY declarations and entity expansion are forbidden by default"))
+			}
+			return .Err(self.Fail(.InvalidSyntax, "unsupported or malformed markup declaration at byte " + p.ToString()))
+		}
+		self.ParseStartTagOpen()
+	}
+
+	fun ParseStartTagOpen(var self) -> XmlSliceToken ! XmlError {
+		if self.depth == 0 && self.seenRoot {
+			return .Err(self.Fail(.InvalidSyntax, "multiple root elements are not allowed"))
+		}
+		let bs = self.src
+		let n = bs.Len()
+		let nameStart = self.pos + 1
+		var nameEnd = nameStart
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `nameStart <= n`.
+			unsafe {
+				nameEnd = ScanNamePtr(bs.AsPtr(), nameStart, n)
+			}
+		}
+		if nameEnd == nameStart {
+			return .Err(self.Fail(.InvalidName, "invalid element name at byte " + nameStart.ToString()))
+		}
+		let nextDepth = self.depth + 1
+		if nextDepth > self.limits.maxDepth {
+			return .Err(self.Fail(.LimitExceeded, "element depth exceeds maxDepth limit (" + self.limits.maxDepth.ToString() + ")"))
+		}
+		if self.depth == 0 {
+			self.seenRoot = true
+		}
+		self.stackSpans.Push(nameStart)
+		self.stackSpans.Push(nameEnd)
+		self.depth = nextDepth
+		self.attrSpans.Clear()
+		self.pos = nameEnd
+		self.inStartTag = true
+		let empty = bs[0..0]
+		.Ok(XmlSliceToken{
+			kind: .StartElement
+			name: bs[nameStart..nameEnd]
+			value: empty
+			selfClosing: false
+		})
+	}
+
+	fun ParseEndTag(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		let nameStart = self.pos + 2
+		var nameEnd = nameStart
+		var p = nameStart
+		var errCode: I64 = 0
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `nameStart <= n`.
+			unsafe {
+				let bp = bs.AsPtr()
+				nameEnd = ScanNamePtr(bp, nameStart, n)
+				if nameEnd == nameStart {
+					errCode = 1
+				} else {
+					p = nameEnd
+					for p < n && IsXmlSpace(*(bp + p)) {
+						p += 1
+					}
+					if p >= n {
+						errCode = 2
+					} else if *(bp + p) != b'>' {
+						errCode = 3
+					} else {
+						p += 1
+					}
+				}
+			}
+		}
+		if errCode == 1 {
+			return .Err(self.Fail(.InvalidName, "invalid end tag name at byte " + nameStart.ToString()))
+		}
+		if errCode == 2 {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated end tag"))
+		}
+		if errCode == 3 {
+			return .Err(self.Fail(.InvalidSyntax, "expected '>' to close end tag at byte " + p.ToString()))
+		}
+		self.pos = p
+		if self.stackSpans.Len() < 2 {
+			return .Err(self.Fail(.MismatchedTag, "unexpected closing tag"))
+		}
+		let topEnd = self.stackSpans[self.stackSpans.Len() - 1]
+		let topStart = self.stackSpans[self.stackSpans.Len() - 2]
+		if !XmlSliceReader.BytesSpanEqual(bs, topStart, topEnd, nameStart, nameEnd) {
+			return .Err(self.Fail(.MismatchedTag, "mismatched closing tag"))
+		}
+		_ = self.stackSpans.Pop()
+		_ = self.stackSpans.Pop()
+		self.depth -= 1
+		let empty = bs[0..0]
+		.Ok(XmlSliceToken{
+			kind: .EndElement
+			name: bs[nameStart..nameEnd]
+			value: empty
+			selfClosing: false
+		})
+	}
+
+	fun ParseComment(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		var p = self.pos + 4
+		let contentStart = p
+		var contentEnd = p
+		var found = false
+		var badDashPos: I64 = -1
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `SkipNotDash8` stays within `[0, n]`.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !found && p < n {
+					p = SkipNotDash8(bp, p, n)
+					if p >= n {
+						break
+					}
+					if n - p >= 2 && *(bp + p + 1) == b'-' {
+						if n - p >= 3 && *(bp + p + 2) == b'>' {
+							contentEnd = p
+							p += 3
+							found = true
+						} else {
+							badDashPos = p
+							break
+						}
+					} else {
+						p += 1
+					}
+				}
+			}
+		}
+		if badDashPos >= 0 {
+			return .Err(self.Fail(.InvalidSyntax, "comment content must not contain '--' at byte " + badDashPos.ToString()))
+		}
+		if !found {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated comment"))
+		}
+		self.pos = p
+		let empty = bs[0..0]
+		let valSlice = if NormalizeNewlinesToScratch(bs, contentStart, contentEnd, self.scratch) {
+			self.scratch.AsSlice()
+		} else {
+			bs[contentStart..contentEnd]
+		}
+		.Ok(XmlSliceToken{
+			kind: .Comment
+			name: empty
+			value: valSlice
+			selfClosing: false
+		})
+	}
+
+	fun ParseCdata(var self) -> XmlSliceToken ! XmlError {
+		if self.depth == 0 {
+			return .Err(self.Fail(.InvalidSyntax, "CDATA section is not allowed outside the root element"))
+		}
+		let bs = self.src
+		let n = bs.Len()
+		var p = self.pos + 9
+		let contentStart = p
+		var contentEnd = p
+		var found = false
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `SkipNotRBracket8` stays within `[0, n]`.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !found && p < n {
+					p = SkipNotRBracket8(bp, p, n)
+					if p >= n {
+						break
+					}
+					if n - p >= 3 && *(bp + p + 1) == b']' && *(bp + p + 2) == b'>' {
+						contentEnd = p
+						p += 3
+						found = true
+					} else {
+						p += 1
+					}
+				}
+			}
+		}
+		if !found {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated CDATA section"))
+		}
+		self.pos = p
+		let empty = bs[0..0]
+		let valSlice = if NormalizeNewlinesToScratch(bs, contentStart, contentEnd, self.scratch) {
+			self.scratch.AsSlice()
+		} else {
+			bs[contentStart..contentEnd]
+		}
+		.Ok(XmlSliceToken{
+			kind: .Cdata
+			name: empty
+			value: valSlice
+			selfClosing: false
+		})
+	}
+
+	fun ParsePI(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		var p = self.pos + 2
+		let nameStart = p
+		var nameEnd = nameStart
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `nameStart <= n`.
+			unsafe {
+				nameEnd = ScanNamePtr(bs.AsPtr(), nameStart, n)
+			}
+		}
+		if nameEnd == nameStart {
+			return .Err(self.Fail(.InvalidName, "invalid processing instruction target at byte " + p.ToString()))
+		}
+		if nameEnd - nameStart == 3 && AsciiLowerByte(bs[nameStart]) == b'x' &&
+				AsciiLowerByte(bs[nameStart + 1]) == b'm' &&
+				AsciiLowerByte(bs[nameStart + 2]) == b'l' {
+			return .Err(self.Fail(.InvalidSyntax, #"processing instruction target "xml" is reserved"#))
+		}
+		p = nameEnd
+		let empty = bs[0..0]
+		if p + 1 < n && bs[p] == b'?' && bs[p + 1] == b'>' {
+			self.pos = p + 2
+			return .Ok(XmlSliceToken{
+				kind: .ProcessingInstruction
+				name: bs[nameStart..nameEnd]
+				value: empty
+				selfClosing: false
+			})
+		}
+		if p >= n {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated processing instruction"))
+		}
+		if !IsXmlSpace(bs[p]) {
+			return .Err(self.Fail(.InvalidSyntax, "processing instruction target must be followed by whitespace or '?>'"))
+		}
+		for p < n && IsXmlSpace(bs[p]) {
+			p += 1
+		}
+		let dataStart = p
+		var dataEnd = p
+		var found = false
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `p` stays within `[0, n]`.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !found && p < n {
+					p = FindByteSimd(bp, p, n, b'?')
+					if p >= n {
+						break
+					}
+					if p + 1 < n && *(bp + p + 1) == b'>' {
+						dataEnd = p
+						p += 2
+						found = true
+					} else {
+						p += 1
+					}
+				}
+			}
+		}
+		if !found {
+			return .Err(self.Fail(.UnexpectedEof, "unterminated processing instruction"))
+		}
+		self.pos = p
+		let valSlice = if NormalizeNewlinesToScratch(bs, dataStart, dataEnd, self.scratch) {
+			self.scratch.AsSlice()
+		} else {
+			bs[dataStart..dataEnd]
+		}
+		.Ok(XmlSliceToken{
+			kind: .ProcessingInstruction
+			name: bs[nameStart..nameEnd]
+			value: valSlice
+			selfClosing: false
+		})
+	}
+
+	fun ParseTextToken(var self) -> XmlSliceToken ! XmlError {
+		let bs = self.src
+		let n = bs.Len()
+		let p0 = self.pos
+		let empty = bs[0..0]
+		if self.depth == 0 {
+			var p = p0
+			for p < n && bs[p] != b'<' {
+				if !IsXmlSpace(bs[p]) {
+					return .Err(self.Fail(
+						.InvalidSyntax,
+						"character data is not allowed outside root element at byte " + p.ToString(),
+					))
+				}
+				p += 1
+			}
+			self.pos = p
+			return .Ok(XmlSliceToken{
+				kind: .Text
+				name: empty
+				value: empty
+				selfClosing: false
+			})
+		}
+		var i = p0
+		var needSlow = false
+		var scanEnd = false
+		var cdataErrPos: I64 = -1
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `SkipPlainText8` uses subtraction-form bounds.
+			unsafe {
+				let bp = bs.AsPtr()
+				for !scanEnd {
+					let fastEnd = SkipPlainText8(bp, i, n)
+					if fastEnd > i {
+						i = fastEnd
+					}
+					if i >= n {
+						scanEnd = true
+					} else {
+						let c = *(bp + i)
+						if c == b'<' {
+							scanEnd = true
+						} else if c == b'&' || c == b'\r' {
+							needSlow = true
+							scanEnd = true
+						} else if c == b']' && n - i >= 3 && *(bp + i + 1) == b']' && *(bp + i + 2) == b'>' {
+							cdataErrPos = i
+							scanEnd = true
+						} else {
+							i += 1
+						}
+					}
+				}
+			}
+		}
+		if cdataErrPos >= 0 {
+			return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + cdataErrPos.ToString()))
+		}
+		if !needSlow {
+			self.pos = i
+			return .Ok(XmlSliceToken{
+				kind: .Text
+				name: empty
+				value: bs[p0..i]
+				selfClosing: false
+			})
+		}
+		var rawEnd = i
+		fixed (bs) {
+			// SAFETY: `bs` is pinned via `fixed`; `i` is in `[0, n]`.
+			unsafe {
+				rawEnd = FindByteSimd(bs.AsPtr(), i, n, b'<')
+			}
+		}
+		let out = self.scratch
+		out.Clear()
+		out.Reserve(rawEnd - p0)
+		if i > p0 {
+			AppendRawBytes(out, bs, p0, i)
+		}
+		var segStart = i
+		for i < rawEnd {
+			let c = bs[i]
+			if c == b']' && i + 2 < rawEnd && bs[i + 1] == b']' && bs[i + 2] == b'>' {
+				return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + i.ToString()))
+			}
+			if c == b'&' {
+				if i > segStart {
+					AppendRawBytes(out, bs, segStart, i)
+				}
+				match DecodeEntityRef(bs[0..rawEnd], i) {
+					.Ok(d) => {
+						AppendCodepointToList(out, d.cp)
+						i = d.next
+					}
+					.Err(e) => return .Err(self.Fail(e.kind, e.message))
+				}
+				segStart = i
+				if i < rawEnd {
+					fixed (bs) {
+						// SAFETY: `bs` is pinned via `fixed`; `i` is in `[0, rawEnd)`.
+						unsafe {
+							i = SkipPlainText8(bs.AsPtr(), i, rawEnd)
+						}
+					}
+				}
+			} else if c == b'\r' {
+				if i > segStart {
+					AppendRawBytes(out, bs, segStart, i)
+				}
+				out.Push(b'\n')
+				i += 1
+				if i < rawEnd && bs[i] == b'\n' {
+					i += 1
+				}
+				segStart = i
+				if i < rawEnd {
+					fixed (bs) {
+						// SAFETY: `bs` is pinned via `fixed`; `i` is in `[0, rawEnd)`.
+						unsafe {
+							i = SkipPlainText8(bs.AsPtr(), i, rawEnd)
+						}
+					}
+				}
+			} else {
+				i += 1
+			}
+		}
+		if rawEnd > segStart {
+			AppendRawBytes(out, bs, segStart, rawEnd)
+		}
+		self.pos = rawEnd
+		.Ok(XmlSliceToken{
+			kind: .Text
+			name: empty
+			value: out.AsSlice()
+			selfClosing: false
+		})
+	}
+}

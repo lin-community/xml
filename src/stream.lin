@@ -94,8 +94,7 @@ def[W] XmlStreamWriter[W] where W: io.Writer {
 		XmlStreamWriter[W]{ inner: inner; stack: []; maxDepth: d }
 	}
 
-	fun Emit(var self, s: String) -> Unit ! XmlError {
-		let bytes = s.Bytes()
+	fun EmitBytes(var self, bytes: Slice[U8]) -> Unit ! XmlError {
 		var off: I64 = 0
 		for off < bytes.Len() {
 			let n = match self.inner.Write(bytes[off..bytes.Len()]) {
@@ -120,27 +119,27 @@ def[W] XmlStreamWriter[W] where W: io.Writer {
 		if self.stack.Len() >= self.maxDepth {
 			return .Err(XmlError.New(.LimitExceeded, "xml stream max depth exceeded"))
 		}
-		var sb = StringBuilder.New()
-		sb.Append("<")
-		sb.Append(name)
+		let buf = List[U8].WithCapacity(name.Len() + attrs.Len() * 16 + 4)
+		buf.Push(b'<')
+		AppendRawStr(buf, name)
 		for a in attrs {
-			sb.Append(" ")
-			sb.Append(a.name)
-			sb.Append("=\"")
-			AppendEscapedAttribute(var sb, a.value)
-			sb.Append("\"")
+			buf.Push(b' ')
+			AppendRawStr(buf, a.name)
+			AppendRawStr(buf, "=\"")
+			AppendEscapedAttributeToList(buf, a.value)
+			buf.Push(b'"')
 		}
-		sb.Append(">")
-		try self.Emit(sb.Build())
+		buf.Push(b'>')
+		try self.EmitBytes(buf.AsSlice())
 		self.stack.Push(name)
 		.Ok(.())
 	}
 
 	/// Writes escaped character data.
 	pub fun Text(var self, text: String) -> Unit ! XmlError {
-		var sb = StringBuilder.New()
-		AppendEscapedText(var sb, text)
-		self.Emit(sb.Build())
+		let buf = List[U8].WithCapacity(text.Len() + 16)
+		AppendEscapedTextToList(buf, text)
+		self.EmitBytes(buf.AsSlice())
 	}
 
 	/// Closes the most recently opened element tag.
@@ -152,7 +151,11 @@ def[W] XmlStreamWriter[W] where W: io.Writer {
 			.Some(v) => v
 			.None => return .Err(XmlError.New(.MismatchedTag, "xml stream: no open element to close"))
 		}
-		self.Emit("</" + name + ">")
+		let buf = List[U8].WithCapacity(name.Len() + 3)
+		AppendRawStr(buf, "</")
+		AppendRawStr(buf, name)
+		buf.Push(b'>')
+		self.EmitBytes(buf.AsSlice())
 	}
 
 	/// Returns the underlying writer after verifying all open tags are closed.
