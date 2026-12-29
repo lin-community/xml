@@ -344,7 +344,7 @@ def XmlReader {
 					for qpos < valEnd {
 						let c = bs[qpos]
 						if c == b'&' {
-							match DecodeEntityRef(bs, qpos) {
+							match DecodeEntityRef(bs[0..valEnd], qpos) {
 								.Ok(d) => {
 									outLen = PutCodepointToBuffer(var buf, outLen, d.cp)
 									qpos = d.next
@@ -376,7 +376,7 @@ def XmlReader {
 					for qpos < valEnd {
 						let c = bs[qpos]
 						if c == b'&' {
-							match DecodeEntityRef(bs, qpos) {
+							match DecodeEntityRef(bs[0..valEnd], qpos) {
 								.Ok(d) => {
 									AppendCodepoint(var sb, d.cp)
 									qpos = d.next

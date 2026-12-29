@@ -592,7 +592,12 @@ pub fun LabelName(name: String) -> String {
 	if name.Len() <= 48 {
 		return name
 	}
-	String.FromBytes(name.Bytes()[0..48]) + "..."
+	let bs = name.Bytes()
+	var end: I64 = 48
+	for end > 0 && (bs[end] & (0xC0 as U8)) == 0x80 as U8 {
+		end -= 1
+	}
+	String.FromBytes(bs[0..end]) + "..."
 }
 
 /// Returns `true` when `bytes` at `pos` starts with the literal ASCII/UTF-8 `literal`.

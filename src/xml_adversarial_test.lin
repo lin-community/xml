@@ -218,3 +218,185 @@ fun TestSwarBoundaryLengthsAndControls(t: ^testing.Test) {
 	ExpectXmlErr(t, ValidateXmlBytes(("aaaaaaaa" + "\xE2\x82").Bytes()), .InvalidUtf8, "truncated 3B utf8")
 	ExpectXmlErr(t, ValidateXmlBytes(("aaaaaaaa" + "\xF0\x9F\x98").Bytes()), .InvalidUtf8, "truncated 4B utf8")
 }
+
+@Test
+fun TestSecurityCveFullBillionLaughsLol9ControlCharsSurrogatesAndCdataEdges(t: ^testing.Test) {
+	// 1. Full 10-level Billion Laughs (lol0..lol9 = 10^9 expansion bomb) rejected fail-closed immediately.
+	let sb = StringBuilder.New()
+	sb.Append(#"<?xml version="1.0"?><!DOCTYPE lolz ["#)
+	sb.Append(#"<!ENTITY lol "lol">"#)
+	sb.Append(#"<!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">"#)
+	sb.Append(#"<!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">"#)
+	sb.Append(#"<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">"#)
+	sb.Append(#"<!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">"#)
+	sb.Append(#"<!ENTITY lol5 "&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;">"#)
+	sb.Append(#"<!ENTITY lol6 "&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;">"#)
+	sb.Append(#"<!ENTITY lol7 "&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;">"#)
+	sb.Append(#"<!ENTITY lol8 "&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;">"#)
+	sb.Append(#"<!ENTITY lol9 "&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;">"#)
+	sb.Append("]><lolz>&lol9;</lolz>")
+	ExpectXmlErr(t, Parse(sb.Build()), .UnsupportedEntity, "full lol9 billion laughs rejected")
+
+	// 2. Every illegal XML 1.0 control byte (0x00..0x08, 0x0B, 0x0C, 0x0E..0x1F) rejected with InvalidCharacter.
+	let illegalBytes: List[U8] = [
+		0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x0Bu8, 0x0Cu8,
+		0x0Eu8, 0x0Fu8, 0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+		0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+	]
+	for b in illegalBytes {
+		let raw: List[U8] = [b'<', b'r', b'>', b, b'<', b'/', b'r', b'>']
+		ExpectXmlErr(t, Parse(String.FromBytes(raw.AsSlice())), .InvalidCharacter, "illegal control byte")
+	}
+	// U+FFFE and U+FFFF non-characters in UTF-8 rejected.
+	let fffe: List[U8] = [b'<', b'r', b'>', 0xEFu8, 0xBFu8, 0xBEu8, b'<', b'/', b'r', b'>']
+	let ffff: List[U8] = [b'<', b'r', b'>', 0xEFu8, 0xBFu8, 0xBFu8, b'<', b'/', b'r', b'>']
+	ExpectXmlErr(t, Parse(String.FromBytes(fffe.AsSlice())), .InvalidCharacter, "U+FFFE rejected")
+	ExpectXmlErr(t, Parse(String.FromBytes(ffff.AsSlice())), .InvalidCharacter, "U+FFFF rejected")
+
+	// 3. Invalid numeric character references (NUL, controls, surrogates, non-chars, >U+10FFFF, huge decimal).
+	let badRefs: Slice[String] = [
+		"<r>&#0;</r>",
+		"<r>&#x0;</r>",
+		"<r>&#1;</r>",
+		"<r>&#8;</r>",
+		"<r>&#11;</r>",
+		"<r>&#12;</r>",
+		"<r>&#31;</r>",
+		"<r>&#xD800;</r>",
+		"<r>&#xDBFF;</r>",
+		"<r>&#xDC00;</r>",
+		"<r>&#xDFFF;</r>",
+		"<r>&#xFFFE;</r>",
+		"<r>&#xFFFF;</r>",
+		"<r>&#x110000;</r>",
+		"<r>&#999999999999999999999999;</r>",
+		#"<r a="&#0;"/>"#,
+		#"<r a="&#xD800;"/>"#,
+	]
+	for bad in badRefs {
+		ExpectXmlErr(t, Parse(bad), .InvalidCharacter, "bad char ref: " + bad)
+	}
+
+	// 4. CDATA ']]>' edge cases (empty, internal ]], trailing ], split CDATA, unclosed, writer rejection).
+	t.Equal(MustParseXml(t, "<r><![CDATA[]]></r>").TextContent(0 as I32), "")
+	t.Equal(MustParseXml(t, "<r><![CDATA[a]]b]]></r>").TextContent(0 as I32), "a]]b")
+	t.Equal(MustParseXml(t, "<r><![CDATA[a]]]></r>").TextContent(0 as I32), "a]")
+	t.Equal(MustParseXml(t, "<r><![CDATA[a]]]]><![CDATA[>b]]></r>").TextContent(0 as I32), "a]]>b")
+	ExpectXmlErr(t, Parse("<r><![CDATA[unclosed"), .UnexpectedEof, "unclosed CDATA")
+	ExpectXmlErr(t, Parse("<r>bad]]>text</r>"), .InvalidSyntax, "]]> in text")
+	var w = XmlWriter.New()
+	_ = t.AssertOk(w.StartElementNoAttrs("r"))
+	ExpectXmlErr(t, w.WriteCdata("illegal]]>here"), .InvalidSyntax, "writer rejects ]]> in CDATA")
+
+	// 5. Deep nesting > 256 (custom maxDepth=256 accepts 256 and rejects 257), duplicate attributes, mismatched tags.
+	let lim256 = XmlLimits.New(256, 256, 1048576)
+	_ = t.AssertOk(ParseWith(NestXml(256, true), lim256))
+	ExpectXmlErr(t, ParseWith(NestXml(257, true), lim256), .LimitExceeded, "depth 257 rejected")
+	ExpectXmlErr(t, Parse(#"<r xmlns:ns="u1" xmlns:ns="u2"/>"#), .DuplicateAttribute, "duplicate xmlns attr")
+	ExpectXmlErr(t, Parse("<a><b></a></b>"), .MismatchedTag, "crossed end tags")
+	ExpectXmlErr(t, Parse("<a></A>"), .MismatchedTag, "case-mismatched end tag")
+	ExpectXmlErr(t, Parse("</a>"), .MismatchedTag, "stray closing tag")
+
+	// 6. Regression: LabelName on >48-byte multi-byte UTF-8 name must remain strictly valid UTF-8.
+	let longCjkName = "要素名".Repeat(10) // 90 UTF-8 bytes (30 CJK chars)
+	let label = LabelName(longCjkName)
+	t.Assert(label.EndsWith("..."), "truncated label ends with ellipsis")
+	_ = t.AssertOk(ValidateXmlValue(label))
+	// Unterminated attribute entity must never scan past closing quote.
+	ExpectXmlErr(t, Parse(#"<r a="&amp" b=";"/>"#), .InvalidSyntax, "unterminated attr entity")
+}
+
+@Test
+fun TestPythonElementTreeNamespaceUtf8AndCharRefParity(t: ^testing.Test) {
+	// Cross-verified against Python `xml.etree.ElementTree.fromstring`
+	let src = """
+		<?xml version="1.0" encoding="UTF-8"?>
+		<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:x="https://example.com/x">
+		  <soap:Header x:trace="a&#9;b&#10;c	d
+		e">
+		    <x:meta xml:lang="zh-CN">世界&#x1F600;</x:meta>
+		  </soap:Header>
+		  <soap:Body>
+		    <x:payload><![CDATA[raw <tag> & "quotes" ] ]]]><![CDATA[]>]]></x:payload>
+		  </soap:Body>
+		</soap:Envelope>
+		"""
+	let doc = MustParseXml(t, src)
+	match doc.NodeAt(doc.root) {
+		.Some(rn) => t.Equal(rn.name, "soap:Envelope")
+		.None => t.Fail("missing root node")
+	}
+	t.Equal(doc.GetAttributeOr(doc.root, "xmlns:soap", ""), "http://schemas.xmlsoap.org/soap/envelope/")
+	t.Equal(doc.GetAttributeOr(doc.root, "xmlns:x", ""), "https://example.com/x")
+
+	let hdr = match doc.FindChild(doc.root, "soap:Header") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("soap:Header not found")
+			return
+		}
+	}
+	// XML 1.0 §3.3.3: char refs &#9;/&#10; stay \t/\n while literal tab/LF normalize to space!
+	t.Equal(doc.GetAttributeOr(hdr, "x:trace", ""), "a\tb\nc d e")
+
+	let meta = match doc.FindChild(hdr, "x:meta") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("x:meta not found")
+			return
+		}
+	}
+	t.Equal(doc.GetAttributeOr(meta, "xml:lang", ""), "zh-CN")
+	t.Equal(doc.TextContent(meta), "世界😀")
+
+	let body = match doc.FindChild(doc.root, "soap:Body") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("soap:Body not found")
+			return
+		}
+	}
+	let payload = match doc.FindChild(body, "x:payload") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("x:payload not found")
+			return
+		}
+	}
+	t.Equal(doc.TextContent(payload), #"raw <tag> & "quotes" ] ]]>"#)
+
+	// Canonical round-trip preserves namespaces, escaped attribute whitespace, and UTF-8.
+	let serialized = ExpectXmlOk(t, doc.ToXml(), "SOAP ToXml")
+	let doc2 = MustParseXml(t, serialized)
+	let hdr2 = match doc2.FindChild(doc2.root, "soap:Header") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("roundtrip soap:Header not found")
+			return
+		}
+	}
+	let meta2 = match doc2.FindChild(hdr2, "x:meta") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("roundtrip x:meta not found")
+			return
+		}
+	}
+	let body2 = match doc2.FindChild(doc2.root, "soap:Body") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("roundtrip soap:Body not found")
+			return
+		}
+	}
+	let payload2 = match doc2.FindChild(body2, "x:payload") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("roundtrip x:payload not found")
+			return
+		}
+	}
+	t.Equal(doc2.GetAttributeOr(hdr2, "x:trace", ""), "a\tb\nc d e")
+	t.Equal(doc2.TextContent(meta2), "世界😀")
+	t.Equal(doc2.TextContent(payload2), #"raw <tag> & "quotes" ] ]]>"#)
+}

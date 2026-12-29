@@ -482,7 +482,7 @@ def XmlReader {
 					} else if c == b']' && p + 2 < n && bs[p + 1] == b']' && bs[p + 2] == b'>' {
 						return .Err(self.Fail(.InvalidSyntax, "']]>' is not allowed in character data at byte " + p.ToString()))
 					} else if c == b'&' {
-						match DecodeEntityRef(bs, p) {
+						match DecodeEntityRef(bs[0..rawEnd], p) {
 							.Ok(d) => {
 								outLen = PutCodepointToBuffer(var buf, outLen, d.cp)
 								p = d.next
@@ -536,7 +536,7 @@ def XmlReader {
 					if i > segStart {
 						sb.AppendSlice(bs[segStart..i])
 					}
-					match DecodeEntityRef(bs, i) {
+					match DecodeEntityRef(bs[0..rawEnd], i) {
 						.Ok(d) => {
 							AppendCodepoint(var sb, d.cp)
 							i = d.next
