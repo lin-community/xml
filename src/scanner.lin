@@ -35,8 +35,8 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipPrintableAscii(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
-			// SAFETY: subtraction-form bound `end - i >= 8` guarantees valid 8-byte read.
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
 				if !XmlAllPrintableAscii8(w) {
@@ -52,6 +52,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipPlainText8(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
@@ -69,6 +70,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipTextEscape8(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
@@ -86,6 +88,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipAttrPlain8(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
@@ -105,6 +108,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	fun SkipAttrVal8(p: *U8, start: I64, end: I64, q: U8) -> I64 {
 		var i = start
 		let qSplat = q as U64 * XML_SWAR_ONES
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
@@ -123,6 +127,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipNotDash8(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
@@ -139,6 +144,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipNotRBracket8(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
@@ -155,6 +161,7 @@ fun XmlAllPrintableAscii8(w: U64) -> Bool {
 	@NoGC
 	fun SkipTextSafePrintable8(p: *U8, start: I64, end: I64) -> I64 {
 		var i = start
+		// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 8` guarantees valid 8-byte unaligned read.
 		unsafe {
 			for end - i >= 8 {
 				let w = mem.ReadUnaligned[U64]((p + i) as *U64)

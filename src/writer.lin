@@ -230,6 +230,7 @@ fun EscapedTextLength(s: String) -> I64 {
 	var outLen: I64 = n
 	var i: I64 = 0
 	fixed (bytes) {
+		// SAFETY: `bytes` is pinned for `[0, n)` while scanning via `SkipTextEscape8`.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
@@ -257,6 +258,7 @@ fun EscapedAttributeLength(s: String) -> I64 {
 	var outLen: I64 = n
 	var i: I64 = 0
 	fixed (bytes) {
+		// SAFETY: `bytes` is pinned for `[0, n)` while scanning via `SkipAttrPlain8`.
 		unsafe {
 			let bp = bytes.AsPtr()
 			for i < n {
