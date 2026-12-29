@@ -1,14 +1,8 @@
 # xml
 
-纯 Lin 零依赖 XML 1.0 工具包：拉取式事件流 `XmlReader`、扁平 Arena DOM（`XmlDoc`，节点按 `I32` 索引）与严格转义写入器 `XmlWriter`。
+[English](README.md) | 简体中文
 
-Pure-Lin, zero-dependency XML 1.0 toolkit: pull event stream, flat-arena DOM, and strict-escaping writer.
-
-[English](README.md) | [简体中文](#简体中文)
-
----
-
-## 简体中文
+纯 Lin 零依赖 XML 1.0 工具包：拉取式事件流 `XmlReader`、扁平 Arena DOM（`XmlDoc`，节点按 `I32` 索引）、`std.io` 流式读写器（`XmlStreamReader` / `XmlStreamWriter`）与严格转义写入器 `XmlWriter`。最低要求 **Lin `>=0.22.0`**。
 
 ### 特性
 
@@ -23,9 +17,11 @@ Pure-Lin, zero-dependency XML 1.0 toolkit: pull event stream, flat-arena DOM, an
 
 ### 安装
 
+要求 **Lin `>=0.22.0`**。
+
 ```toml
 [dependencies]
-"lin-community/xml" = "0.1.0"
+"lin-community/xml" = "0.1.3"
 ```
 
 ```bash
@@ -102,11 +98,18 @@ pub fun Demo() {
 - `reader.lin` / `reader_tags.lin`：`XmlEvent` 变体（`XmlDecl`、`StartElement`、`EndElement`、`Text`、`Cdata`、`Comment`、`ProcessingInstruction`、`Eof`）；`XmlDeclInfo`；`XmlReader`（`New`、`NewWith`、`Limits`、`Depth`、`Position`、`Declaration`、`Next`）；`ReadEvents`、`ReadEventsWith`。
 - `arena.lin`：`NO_NODE`、`NO_ATTR`、`DOC_NODE`；`XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`；`XmlNode`、`XmlAttrEntry`、`XmlDoc`（`New`、`NewWith`、`Parse`、`ParseWith`、`RootIndex`、`NodeCount`、`NodeAt`、`AttributeCount`、`Attributes`、`GetAttribute`、`GetAttributeOr`、`ChildNodes`、`ChildElements`、`TextContent`、`FindChild`、`FindChildren`、`ToXml`）。
 - `writer.lin`：`EscapeText`、`EscapeAttributeValue`；`XmlWriter`（`New`、`NewWith`、`WriteXmlDecl`、`WriteDeclaration`、`StartElement`、`StartElementNoAttrs`、`EmptyElement`、`EmptyElementNoAttrs`、`EndElement`、`EndElementNamed`、`WriteText`、`WriteCdata`、`WriteComment`、`WriteProcessingInstruction`、`Finish`）。
+- `stream.lin`：`std.io` 流式接口 `XmlStreamReader[R]`（`New`、`NextEvent`）与 `XmlStreamWriter[W]`（`New`、`StartElement`、`Text`、`EndElement`、`Finish`）（`0.1.2` 新增）。
 - `xml.lin`：顶层 `Parse(input)`、`ParseWith(input, limits)`、`ToXml(doc)`。
+
+### 近期性能优化（`0.1.3`）
+
+- `src/scanner.lin` / `src/reader.lin` / `src/reader_tags.lin` 采用 8 字节 SWAR UTF-8、文本与属性扫描。
+- `src/writer.lin` 单遍完成转义与校验。
+- `src/arena.lin` 使用 `mem.Equal` 进行字符串驻留对比。
 
 ### 性能基线（Performance Baselines）
 
-使用隔离官方 `Lin 0.20.2` 工具链在 `aarch64-macos` 实测：
+历史基线，使用隔离官方 `Lin 0.20.2` 工具链在 `aarch64-macos` 实测：
 
 ```bash
 lin bench . --samples 5 --time 200ms

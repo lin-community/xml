@@ -1,14 +1,8 @@
 # xml
 
-Pure-Lin, zero-dependency XML 1.0 toolkit: a pull event stream (`XmlReader`), flat-arena DOM (`XmlDoc` with `I32` node indices), and a strict-escaping writer (`XmlWriter`).
+English | [简体中文](README.zh-CN.md)
 
-纯 Lin 零依赖 XML 1.0 工具包：拉取式事件流 `XmlReader`、扁平 Arena DOM（`XmlDoc`，节点按 `I32` 索引）与严格转义写入器 `XmlWriter`。
-
-[English](#english) | [简体中文](README.zh-CN.md)
-
----
-
-## English
+Pure-Lin, zero-dependency XML 1.0 toolkit: a pull event stream (`XmlReader`), flat-arena DOM (`XmlDoc` with `I32` node indices), `std.io` streaming reader/writer (`XmlStreamReader` / `XmlStreamWriter`), and a strict-escaping writer (`XmlWriter`). Requires **Lin `>=0.22.0`**.
 
 ### Features
 
@@ -23,9 +17,11 @@ Pure-Lin, zero-dependency XML 1.0 toolkit: a pull event stream (`XmlReader`), fl
 
 ### Installation
 
+Requires **Lin `>=0.22.0`**.
+
 ```toml
 [dependencies]
-"lin-community/xml" = "0.1.0"
+"lin-community/xml" = "0.1.3"
 ```
 
 ```bash
@@ -105,11 +101,18 @@ pub fun Demo() {
 - `reader.lin` / `reader_tags.lin`: `XmlEvent` variants (`XmlDecl`, `StartElement`, `EndElement`, `Text`, `Cdata`, `Comment`, `ProcessingInstruction`, `Eof`); `XmlDeclInfo`; `XmlReader` (`New`, `NewWith`, `Limits`, `Depth`, `Position`, `Declaration`, `Next`); `ReadEvents`, `ReadEventsWith`.
 - `arena.lin`: `NO_NODE`, `NO_ATTR`, `DOC_NODE`; `XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`; `XmlNode`, `XmlAttrEntry`, `XmlDoc` (`New`, `NewWith`, `Parse`, `ParseWith`, `RootIndex`, `NodeCount`, `NodeAt`, `AttributeCount`, `Attributes`, `GetAttribute`, `GetAttributeOr`, `ChildNodes`, `ChildElements`, `TextContent`, `FindChild`, `FindChildren`, `ToXml`).
 - `writer.lin`: `EscapeText`, `EscapeAttributeValue`; `XmlWriter` (`New`, `NewWith`, `WriteXmlDecl`, `WriteDeclaration`, `StartElement`, `StartElementNoAttrs`, `EmptyElement`, `EmptyElementNoAttrs`, `EndElement`, `EndElementNamed`, `WriteText`, `WriteCdata`, `WriteComment`, `WriteProcessingInstruction`, `Finish`).
+- `stream.lin`: `XmlStreamReader[R]` (`New`, `NextEvent`) and `XmlStreamWriter[W]` (`New`, `StartElement`, `Text`, `EndElement`, `Finish`) for `std.io` streaming (added in `0.1.2`).
 - `xml.lin`: top-level `Parse(input)`, `ParseWith(input, limits)`, `ToXml(doc)`.
+
+### Recent Performance Improvements (`0.1.3`)
+
+- 8-byte SWAR UTF-8, text, and attribute scans in `src/scanner.lin` / `src/reader.lin` / `src/reader_tags.lin`.
+- Single-pass escape + validation in `src/writer.lin`.
+- `mem.Equal`-based string interning in `src/arena.lin`.
 
 ### Performance Baselines
 
-Measured with the isolated official `Lin 0.20.2` toolchain on `aarch64-macos`:
+Historical baseline measured with the isolated official `Lin 0.20.2` toolchain on `aarch64-macos`:
 
 ```bash
 lin bench . --samples 5 --time 200ms
