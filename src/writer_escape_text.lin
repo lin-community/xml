@@ -1,0 +1,300 @@
+//! Single-pass SIMD XML 1.0 text validation and escaping helpers.
+
+import core.mem
+
+fun AppendEscapedTextToList(dst: List[U8], s: String) {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipTextEscape8 uses subtraction-form `n - i >= 16`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextEscape8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b == b'&' {
+					if i > segStart {
+						AppendRawBytes(dst, bytes, segStart, i)
+					}
+					AppendRawStr(dst, "&amp;")
+					segStart = i + 1
+				} else if b == b'<' {
+					if i > segStart {
+						AppendRawBytes(dst, bytes, segStart, i)
+					}
+					AppendRawStr(dst, "&lt;")
+					segStart = i + 1
+				} else if b == b'>' {
+					if i > segStart {
+						AppendRawBytes(dst, bytes, segStart, i)
+					}
+					AppendRawStr(dst, "&gt;")
+					segStart = i + 1
+				} else if b == b'\r' {
+					if i > segStart {
+						AppendRawBytes(dst, bytes, segStart, i)
+					}
+					AppendRawStr(dst, "&#13;")
+					segStart = i + 1
+				}
+				i += 1
+			}
+		}
+	}
+	if segStart < n {
+		AppendRawBytes(dst, bytes, segStart, n)
+	}
+}
+
+/// Single-pass SIMD XML 1.0 validation and text escaping directly into `dst`.
+/// Rolls back `dst` on error.
+fun AppendValidatedEscapedTextToList(dst: List[U8], s: String) -> I64 ! XmlError {
+	let startLen = dst.Len()
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	dst.Reserve(n)
+	var segStart: I64 = 0
+	var i: I64 = 0
+	var needSlowUtf8 = false
+	var badCharByte: U8 = 0u8
+	var badCharPos: I64 = -1
+	var fastAllPlain = false
+	fixed (dst, bytes) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `startLen + n`; both buffers pinned via `fixed`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextSafePrintable8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b >= 0x80 as U8 {
+					needSlowUtf8 = true
+					break
+				}
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+					break
+				}
+				if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 {
+					i += 1
+				} else {
+					badCharByte = b
+					badCharPos = i
+					break
+				}
+			}
+			if i == n && !needSlowUtf8 && badCharPos < 0 {
+				let dp = dst.AsPtr() + startLen
+				if n <= 16 {
+					var k = 0
+					for k < n {
+						*(dp + k) = *(bp + k)
+						k += 1
+					}
+				} else {
+					mem.Copy(dp, bp, n)
+				}
+				dst.SetLen(startLen + n)
+				fastAllPlain = true
+			}
+		}
+	}
+	if fastAllPlain {
+		return .Ok(n)
+	}
+	if badCharPos >= 0 {
+		return .Err(XmlError.InvalidCharacter("character U+" + (badCharByte as U32).ToString() + " is not allowed in XML 1.0 at byte " + badCharPos.ToString()))
+	}
+	if !needSlowUtf8 {
+		fixed (bytes) {
+			// SAFETY: `bytes` is pinned via `fixed`; `SkipTextSafePrintable8` uses subtraction-form bounds.
+			unsafe {
+				let bp = bytes.AsPtr()
+				for i < n {
+					let fastEnd = SkipTextSafePrintable8(bp, i, n)
+					if fastEnd > i {
+						i = fastEnd
+						if i >= n {
+							break
+						}
+					}
+					let b = *(bp + i)
+					if b >= 0x80 as U8 {
+						needSlowUtf8 = true
+						break
+					}
+					if b == b'&' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&amp;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'<' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&lt;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'>' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&gt;")
+						segStart = i + 1
+						i += 1
+					} else if b == b'\r' {
+						if i > segStart {
+							AppendRawBytes(dst, bytes, segStart, i)
+						}
+						AppendRawStr(dst, "&#13;")
+						segStart = i + 1
+						i += 1
+					} else if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 {
+						i += 1
+					} else {
+						badCharByte = b
+						badCharPos = i
+						break
+					}
+				}
+			}
+		}
+	}
+	if badCharPos >= 0 {
+		// SAFETY: `startLen <= dst.Len()`; truncating restores `dst` on error.
+		unsafe {
+			dst.SetLen(startLen)
+		}
+		return .Err(XmlError.InvalidCharacter("character U+" + (badCharByte as U32).ToString() + " is not allowed in XML 1.0 at byte " + badCharPos.ToString()))
+	}
+	if needSlowUtf8 {
+		match ValidateXmlBytes(bytes[i..n]) {
+			.Ok(_) => {}
+			.Err(e) => {
+				// SAFETY: `startLen <= dst.Len()`; truncating restores `dst` on error.
+				unsafe {
+					dst.SetLen(startLen)
+				}
+				return .Err(e)
+			}
+		}
+		if i > segStart {
+			AppendRawBytes(dst, bytes, segStart, i)
+		}
+		AppendEscapedTextToList(dst, s[i..n])
+		return .Ok(dst.Len() - startLen)
+	}
+	if segStart < n {
+		AppendRawBytes(dst, bytes, segStart, n)
+	}
+	.Ok(dst.Len() - startLen)
+}
+
+/// Single-pass XML 1.0 validation and escaped-text length measurement.
+fun ValidateAndMeasureText(s: String) -> I64 ! XmlError {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var outLen: I64 = n
+	var needSlow = false
+	var i: I64 = 0
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipTextSafePrintable8 uses subtraction-form bounds.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextSafePrintable8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b >= 0x80 as U8 {
+					needSlow = true
+					break
+				}
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+					outLen += 4
+					i += 1
+				} else if b >= 0x20 as U8 || b == 0x9 as U8 || b == 0xA as U8 {
+					i += 1
+				} else {
+					return .Err(XmlError.InvalidCharacter("character U+" + (b as U32).ToString() + " is not allowed in XML 1.0 at byte " + i.ToString()))
+				}
+			}
+		}
+	}
+	if !needSlow {
+		return .Ok(outLen)
+	}
+	match ValidateXmlBytes(bytes) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	.Ok(EscapedTextLength(s))
+}
+
+fun EscapedTextLength(s: String) -> I64 {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var outLen: I64 = n
+	var i: I64 = 0
+	fixed (bytes) {
+		// SAFETY: `bytes` is pinned for `[0, n)` while scanning via `SkipTextEscape8`.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipTextEscape8(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b = *(bp + i)
+				if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+					outLen += 4
+				}
+				i += 1
+			}
+		}
+	}
+	outLen
+}
+
+/// Escapes `s` for XML element text directly into `dst`, returning bytes appended (rolls back `dst` on error).
+pub fun EscapeTextInto(s: String, dst: List[U8]) -> I64 ! XmlError {
+	AppendValidatedEscapedTextToList(dst, s)
+}
+
+/// Escapes `s` for XML element text (strictly validates UTF-8 and XML 1.0 characters first).
+pub fun EscapeText(s: String) -> String ! XmlError {
+	let outLen = try ValidateAndMeasureText(s)
+	if outLen == s.Len() {
+		return .Ok(s)
+	}
+	let dst = List[U8].WithCapacity(outLen)
+	AppendEscapedTextToList(dst, s)
+	.Ok(String.FromBytes(dst.AsSlice()))
+}

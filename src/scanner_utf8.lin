@@ -1,0 +1,248 @@
+//! UTF-8 / XML 1.0 character validation and ASCII string helpers.
+
+struct Utf8Rune {
+	code: U32
+	width: I64
+}
+
+/// Returns `true` when `cp` is a legal XML 1.0 `Char` production scalar value.
+@NoGC
+pub fun IsXmlChar(cp: U32) -> Bool {
+	cp == 0x9 as U32 || cp == 0xA as U32 || cp == 0xD as U32 ||
+		(cp >= 0x20 as U32 && cp <= 0xD7FF as U32) ||
+		(cp >= 0xE000 as U32 && cp <= 0xFFFD as U32) ||
+		(cp >= 0x10000 as U32 && cp <= 0x10FFFF as U32)
+}
+
+/// Returns `true` for XML 1.0 whitespace bytes (`#x20`, `#x9`, `#xA`, `#xD`).
+@NoGC
+pub fun IsXmlSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+fun DecodeUtf8At(bytes: Slice[U8], pos: I64) -> Utf8Rune {
+	let b0 = bytes[pos]
+	if b0 < 0x80 as U8 {
+		return Utf8Rune{ code: b0 as U32; width: 1 }
+	}
+	if b0 < 0xE0 as U8 {
+		let b1 = bytes[pos + 1]
+		return Utf8Rune{
+			code: (((b0 as U32) & (0x1F as U32)) << (6 as U32)) | ((b1 as U32) & (0x3F as U32))
+			width: 2
+		}
+	}
+	if b0 < 0xF0 as U8 {
+		let b1 = bytes[pos + 1]
+		let b2 = bytes[pos + 2]
+		return Utf8Rune{
+			code: (((b0 as U32) & (0x0F as U32)) << (12 as U32)) |
+				(((b1 as U32) & (0x3F as U32)) << (6 as U32)) | ((b2 as U32) & (0x3F as U32))
+			width: 3
+		}
+	}
+	let b1 = bytes[pos + 1]
+	let b2 = bytes[pos + 2]
+	let b3 = bytes[pos + 3]
+	Utf8Rune{
+		code: (((b0 as U32) & (0x07 as U32)) << (18 as U32)) |
+			(((b1 as U32) & (0x3F as U32)) << (12 as U32)) |
+			(((b2 as U32) & (0x3F as U32)) << (6 as U32)) | ((b3 as U32) & (0x3F as U32))
+		width: 4
+	}
+}
+
+/// Validates that `bytes` is strict UTF-8 containing only legal XML 1.0 characters.
+pub fun ValidateXmlBytes(bytes: Slice[U8]) -> Unit ! XmlError {
+	let n = bytes.Len()
+	var i: I64 = 0
+	fixed (bytes) {
+		// SAFETY: bytes is pinned via fixed; SkipPrintableAscii uses subtraction-form bounds.
+		unsafe {
+			let bp = bytes.AsPtr()
+			for i < n {
+				let fastEnd = SkipPrintableAscii(bp, i, n)
+				if fastEnd > i {
+					i = fastEnd
+					if i >= n {
+						break
+					}
+				}
+				let b0 = *(bp + i)
+				if b0 < 0x80 as U8 {
+					if b0 >= 0x20 as U8 || b0 == 0x9 as U8 || b0 == 0xA as U8 || b0 == 0xD as U8 {
+						i += 1
+					} else {
+						return .Err(XmlError.InvalidCharacter("character U+" + (b0 as U32).ToString() + " is not allowed in XML 1.0 at byte " + i.ToString()))
+					}
+				} else {
+					var cp: U32 = 0 as U32
+					var width: I64 = 1
+					if b0 >= 0xC2 as U8 && b0 <= 0xDF as U8 {
+						if n - i < 2 {
+							return .Err(XmlError.InvalidUtf8("truncated 2-byte UTF-8 sequence at byte " + i.ToString()))
+						}
+						let b1 = *(bp + i + 1)
+						if b1 < 0x80 as U8 || b1 > 0xBF as U8 {
+							return .Err(XmlError.InvalidUtf8("invalid UTF-8 continuation byte at byte " + (i + 1).ToString()))
+						}
+						cp = (((b0 as U32) & (0x1F as U32)) << (6 as U32)) | ((b1 as U32) & (0x3F as U32))
+						width = 2
+					} else if b0 >= 0xE0 as U8 && b0 <= 0xEF as U8 {
+						if n - i < 3 {
+							return .Err(XmlError.InvalidUtf8("truncated 3-byte UTF-8 sequence at byte " + i.ToString()))
+						}
+						let b1 = *(bp + i + 1)
+						let b2 = *(bp + i + 2)
+						if b1 < 0x80 as U8 || b1 > 0xBF as U8 || b2 < 0x80 as U8 || b2 > 0xBF as U8 {
+							return .Err(XmlError.InvalidUtf8("invalid UTF-8 continuation byte at byte " + i.ToString()))
+						}
+						if b0 == 0xE0 as U8 && b1 < 0xA0 as U8 {
+							return .Err(XmlError.InvalidUtf8("overlong 3-byte UTF-8 sequence at byte " + i.ToString()))
+						}
+						if b0 == 0xED as U8 && b1 > 0x9F as U8 {
+							return .Err(XmlError.InvalidUtf8("UTF-8 encoded surrogate at byte " + i.ToString()))
+						}
+						cp = (((b0 as U32) & (0x0F as U32)) << (12 as U32)) |
+							(((b1 as U32) & (0x3F as U32)) << (6 as U32)) |
+							((b2 as U32) & (0x3F as U32))
+						width = 3
+					} else if b0 >= 0xF0 as U8 && b0 <= 0xF4 as U8 {
+						if n - i < 4 {
+							return .Err(XmlError.InvalidUtf8("truncated 4-byte UTF-8 sequence at byte " + i.ToString()))
+						}
+						let b1 = *(bp + i + 1)
+						let b2 = *(bp + i + 2)
+						let b3 = *(bp + i + 3)
+						if b1 < 0x80 as U8 || b1 > 0xBF as U8 || b2 < 0x80 as U8 ||
+								b2 > 0xBF as U8 || b3 < 0x80 as U8 || b3 > 0xBF as U8 {
+							return .Err(XmlError.InvalidUtf8("invalid UTF-8 continuation byte at byte " + i.ToString()))
+						}
+						if b0 == 0xF0 as U8 && b1 < 0x90 as U8 {
+							return .Err(XmlError.InvalidUtf8("overlong 4-byte UTF-8 sequence at byte " + i.ToString()))
+						}
+						if b0 == 0xF4 as U8 && b1 > 0x8F as U8 {
+							return .Err(XmlError.InvalidUtf8("code point above U+10FFFF at byte " + i.ToString()))
+						}
+						cp = (((b0 as U32) & (0x07 as U32)) << (18 as U32)) |
+							(((b1 as U32) & (0x3F as U32)) << (12 as U32)) |
+							(((b2 as U32) & (0x3F as U32)) << (6 as U32)) |
+							((b3 as U32) & (0x3F as U32))
+						width = 4
+					} else {
+						return .Err(XmlError.InvalidUtf8("invalid UTF-8 lead byte at byte " + i.ToString()))
+					}
+					if !IsXmlChar(cp) {
+						return .Err(XmlError.InvalidCharacter("character U+" + cp.ToString() + " is not allowed in XML 1.0 at byte " + i.ToString()))
+					}
+					i += width
+				}
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Validates that a `String` is strict UTF-8 containing only legal XML 1.0 characters.
+pub fun ValidateXmlValue(s: String) -> Unit ! XmlError {
+	ValidateXmlBytes(s.Bytes())
+}
+
+/// Returns a short, safe diagnostic label for a (possibly hostile) element or attribute name.
+pub fun LabelName(name: String) -> String {
+	if name.Len() <= 48 {
+		return name
+	}
+	let bs = name.Bytes()
+	var end: I64 = 48
+	for end > 0 && (bs[end] & (0xC0 as U8)) == 0x80 as U8 {
+		end -= 1
+	}
+	String.FromBytes(bs[0..end]) + "..."
+}
+
+/// Returns `true` when `bytes` at `pos` starts with the literal ASCII/UTF-8 `literal`.
+pub fun MatchesLiteral(bytes: Slice[U8], pos: I64, literal: String) -> Bool {
+	let lit = literal.Bytes()
+	let ln = lit.Len()
+	if pos < 0 || pos + ln > bytes.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ln {
+		if bytes[pos + i] != lit[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Lowercases an ASCII byte; other bytes are returned unchanged.
+@NoGC
+pub fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		return (b + 32 as U8) as U8
+	}
+	b
+}
+
+/// ASCII case-insensitive equality.
+pub fun AsciiEqualIgnoreCase(a: String, b: String) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	var i: I64 = 0
+	for i < ab.Len() {
+		if AsciiLowerByte(ab[i]) != AsciiLowerByte(bb[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` when `s` is a legal XML `EncName`.
+pub fun IsEncName(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return false
+	}
+	let b = s.ByteAt(0)
+	let firstOk = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+	if !firstOk {
+		return false
+	}
+	var i: I64 = 1
+	for i < n {
+		let c = s.ByteAt(i)
+		let ok = (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') ||
+			c == b'.' || c == b'_' || c == b'-'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Appends the UTF-8 encoding of a legal XML scalar value to `sb`.
+pub fun AppendCodepoint(var sb: StringBuilder, cp: U32) {
+	if cp <= 0x7F as U32 {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF as U32 {
+		sb.AppendByte(((0xC0 as U32) | (cp >> 6)) as U8)
+		sb.AppendByte(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	} else if cp <= 0xFFFF as U32 {
+		sb.AppendByte(((0xE0 as U32) | (cp >> 12)) as U8)
+		sb.AppendByte(((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8)
+		sb.AppendByte(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	} else {
+		sb.AppendByte(((0xF0 as U32) | (cp >> 18)) as U8)
+		sb.AppendByte(((0x80 as U32) | ((cp >> 12) & (0x3F as U32))) as U8)
+		sb.AppendByte(((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8)
+		sb.AppendByte(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	}
+}

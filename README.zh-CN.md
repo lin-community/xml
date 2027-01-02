@@ -17,11 +17,11 @@
 
 ### 安装
 
-要求 **Lin `>=0.22.0-rc.1`**。
+要求 **Lin `>=0.22.0`**。
 
 ```toml
 [dependencies]
-"lin-community/xml" = "0.1.5"
+"lin-community/xml" = "0.1.7"
 ```
 
 ```bash
@@ -93,37 +93,33 @@ pub fun Demo() {
 - `errors.lin`：`XmlErrorKind { InvalidSyntax, UnexpectedEof, MismatchedTag, DuplicateAttribute, InvalidAttribute, InvalidName, InvalidCharacter, InvalidUtf8, UnsupportedEntity, UnsupportedEncoding, LimitExceeded, InvalidLimits }`；`XmlError`（`New`、各类型构造、`Kind`、带 `"xml: "` 前缀的 `ToString`）。
 - `limits.lin`：`DEFAULT_MAX_DEPTH = 128`、`DEFAULT_MAX_ATTRIBUTES = 256`、`DEFAULT_MAX_BYTES = 33554432`；`XmlLimits`（`Default`、`New(maxDepth, maxAttributes, maxBytes)`、`IsValid`）。
 - `types.lin`：`XmlAttribute { name, value }`、`Attr(name, value)`。
-- `scanner.lin`：`IsXmlChar`、`IsNameStart`、`IsNameChar`、`IsXmlSpace`、`ValidateXmlBytes`、`ValidateXmlValue`、`ScanName`、`ValidateName`、`LabelName`、`MatchesLiteral`、`AsciiLowerByte`、`AsciiEqualIgnoreCase`、`IsEncName`、`AppendCodepoint`。
+- `scanner.lin` / `scanner_simd.lin` / `scanner_utf8.lin`：`IsXmlChar`、`IsNameStart`、`IsNameChar`、`IsXmlSpace`、`ValidateXmlBytes`、`ValidateXmlValue`、`ScanName`、`ValidateName`、`LabelName`、`MatchesLiteral`、`AsciiLowerByte`、`AsciiEqualIgnoreCase`、`IsEncName`、`AppendCodepoint`。
 - `entities.lin`：`NormalizeNewlines`；内部 `DecodeEntityRef` / `PutCodepointToBuffer`。
 - `reader.lin` / `reader_tags.lin`：`XmlEvent` 变体（`XmlDecl`、`StartElement`、`EndElement`、`Text`、`Cdata`、`Comment`、`ProcessingInstruction`、`Eof`）；`XmlDeclInfo`；`XmlReader`（`New`、`NewWith`、`Limits`、`Depth`、`Position`、`Declaration`、`Next`）；`ReadEvents`、`ReadEventsWith`。
-- `slice_reader.lin`：零分配流式 `Slice[U8]` 分词器：`XmlSliceTokenKind`、`XmlSliceToken`、`XmlSliceReader`（`New`、`NewWith`、`Limits`、`Depth`、`Position`、`Next`）（`0.1.5` 新增）。
-- `arena.lin`：`NO_NODE`、`NO_ATTR`、`DOC_NODE`；`XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`；`XmlNode`、`XmlAttrEntry`、`XmlDoc`（`New`、`NewWith`、`Parse`、`ParseWith`、`ParseSlice`、`ParseSliceWith`、`RootIndex`、`NodeCount`、`NodeAt`、`AttributeCount`、`Attributes`、`GetAttribute`、`GetAttributeOr`、`ChildNodes`、`ChildElements`、`TextContent`、`FindChild`、`FindChildren`、`ToXml`、`ToXmlInto`）。
-- `writer.lin`：`EscapeText`、`EscapeTextInto`、`EscapeAttributeValue`、`EscapeAttributeValueInto`；`XmlWriter`（`New`、`NewWith`、`WriteXmlDecl`、`WriteDeclaration`、`StartElement`、`StartElementNoAttrs`、`EmptyElement`、`EmptyElementNoAttrs`、`EndElement`、`EndElementNamed`、`WriteText`、`WriteCdata`、`WriteComment`、`WriteProcessingInstruction`、`WriteInto`、`Finish`）。
+- `slice_reader.lin` / `slice_reader_markup.lin`：零分配流式 `Slice[U8]` 分词器：`XmlSliceTokenKind`、`XmlSliceToken`、`XmlSliceReader`（`New`、`NewWith`、`Limits`、`Depth`、`Position`、`Next`）（`0.1.5` 新增）。
+- `arena.lin` / `arena_query.lin`：`NO_NODE`、`NO_ATTR`、`DOC_NODE`；`XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`；`XmlNode`、`XmlAttrEntry`、`XmlDoc`（`New`、`NewWith`、`Parse`、`ParseWith`、`ParseSlice`、`ParseSliceWith`、`RootIndex`、`NodeCount`、`NodeAt`、`AttributeCount`、`Attributes`、`GetAttribute`、`GetAttributeOr`、`ChildNodes`、`ChildElements`、`TextContent`、`FindChild`、`FindChildren`、`ToXml`、`ToXmlInto`）。
+- `writer.lin` / `writer_escape_text.lin` / `writer_escape_attr.lin`：`EscapeText`、`EscapeTextInto`、`EscapeAttributeValue`、`EscapeAttributeValueInto`；`XmlWriter`（`New`、`NewWith`、`WriteXmlDecl`、`WriteDeclaration`、`StartElement`、`StartElementNoAttrs`、`EmptyElement`、`EmptyElementNoAttrs`、`EndElement`、`EndElementNamed`、`WriteText`、`WriteCdata`、`WriteComment`、`WriteProcessingInstruction`、`WriteInto`、`Finish`）。
 - `stream.lin`：`std.io` 流式接口 `XmlStreamReader[R]`（`New`、`NextEvent`）与 `XmlStreamWriter[W]`（`New`、`StartElement`、`Text`、`EndElement`、`Finish`）（`0.1.2` 新增）。
 - `xml.lin`：顶层 `Parse`、`ParseWith`、`ParseSlice`、`ParseSliceWith`、`ToXml`、`ToXmlInto`。
 
-### 性能基准（`0.1.5`）
+### 性能基准（`0.1.7`）
 
-测试环境：Apple M6（`aarch64-macos`），`Lin 0.22.0-rc.1 --opt speed`，对比 `0.1.4` 基线、Python 3.15 `xml.etree.ElementTree`（C Expat）与 Go `1.27.5` `encoding/xml`：
+测试环境：`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`（`Lin 0.22.0`）：
 
-- **`0.1.5` 核心优化**：
+- **核心性能架构**：
   - 跨平台 `core.simd.U8x16` 向量化扫描（NEON / SSE2 / WASM SIMD128）：64 字节展开 UTF-8/XML 1.0 字符校验、`<`/`&`/`\r`/`]` 文本扫描、属性扫描、注释（`--`）、CDATA（`]]>`）与转义扫描。
-  - `XmlReader` 零拷贝 `String` 切片（消除逐节点/属性 `String.FromBytes` 与线性名称驻留）、`mem.Equal` 结束标签直比、复用实体解码缓冲，以及融合单遍校验+转义 `List[U8]` 写入器。
-  - 新增零分配缓冲 API（`0 breaking`）：`XmlSliceReader`、`ParseSlice`、`ParseSliceWith`、`EscapeTextInto`、`EscapeAttributeValueInto`、`XmlDoc.ToXmlInto`、`ToXmlInto`、`XmlWriter.WriteInto`。
+  - `XmlReader` 零拷贝 `String` 切片、`mem.Equal` 结束标签直比、复用实体解码缓冲，以及融合单遍校验+转义 `List[U8]` 写入器。
+  - 零分配缓冲 API：`XmlSliceReader`、`ParseSlice`、`ParseSliceWith`、`EscapeTextInto`、`EscapeAttributeValueInto`、`XmlDoc.ToXmlInto`、`ToXmlInto`、`XmlWriter.WriteInto`。
 
-| 基准 | `xml 0.1.4` | `xml 0.1.5` | 加速比 | 说明 |
-| --- | ---: | ---: | ---: | --- |
-| `BenchParseTextHeavy64KBXml` | `107.2 us`（`568.8 MB/s`） | **`21.0 us`**（`2.83 GB/s`） | **5.10×** | 12 allocs |
-| `BenchParseDense64KBXml` | `4.8 ms`（`16.9 MB/s`，`5994 allocs`） | **`1.6 ms`**（`50.9 MB/s`，`1460 allocs`） | **3.00×** | 分配减少 4.11× |
-| `BenchParse64KBXml` | `703.4 us`（`85.4 MB/s`，`1033 allocs`） | **`264.6 us`**（`227.0 MB/s`，`124 allocs`） | **2.66×** | 分配减少 8.33× |
-| `BenchParseSmallXml` | `11.7 us`（`10.8 MB/s`） | **`5.6 us`**（`22.5 MB/s`） | **2.09×** | — |
-| `BenchWrite64KBXml` | `3.1 ms`（`26.6 MB/s`） | **`1.5 ms`**（`53.0 MB/s`） | **2.07×** | 9 allocs |
-| `BenchReader64KBXml` | `3.1 ms`（`25.9 MB/s`） | **`1.6 ms`**（`50.5 MB/s`） | **1.94×** | — |
-| `BenchEscapeText1KB` | `14.9 us`（`138.5 MB/s`） | **`8.1 us`**（`255.8 MB/s`） | **1.84×** | — |
-| 1 MiB XML（`Parse` 完整 DOM） | `27.99 ms`（`35.7 MB/s`） | **`10.75 ms`**（`93.1 MB/s`） | **2.60×** | **超越 Python C Expat 1.14×**（`12.25 ms`）与 **Go `encoding/xml` 1.15×**（`12.34 ms`） |
-| 1 MiB XML（`XmlReader`） | `33.29 ms`（`30.0 MB/s`） | **`10.30 ms`**（`97.1 MB/s`） | **3.23×** | **快于 Go `encoding/xml` 1.20×** |
-| 1 MiB XML（`XmlSliceReader` 零分配） | — | **`9.17 ms`**（`109.1 MB/s`） | — | **超越 Go `encoding/xml` 与 C Expat 1.35×** |
-| 1 MiB XML（`ToXmlInto`，0 字节差异） | `18.81 ms`（`53.2 MB/s`） | **`10.64 ms`**（`94.0 MB/s`） | **1.77×** | **快于 Python `ET.tostring` 2.44×**（`25.97 ms`） |
+| 基准 | 中位数（`0.1.7`） | 吞吐量 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchParseTextHeavy64KBXml` | **`21.5 us`** | `2.76 GB/s` | `164.2 KB` | `12` |
+| `BenchParse64KBXml` | **`269.0 us`** | `223.4 MB/s` | `163.6 KB` | `124` |
+| `BenchParseDense64KBXml` | **`1.6 ms`** | `49.6 MB/s` | `677.9 KB` | `1460` |
+| `BenchReader64KBXml` | **`1.6 ms`** | `50.3 MB/s` | `213.4 KB` | `4304` |
+| `BenchWrite64KBXml` | **`1.6 ms`** | `52.3 MB/s` | `188.1 KB` | `9` |
+| `BenchParseSmallXml` | **`5.6 us`** | `22.7 MB/s` | `1.8 KB` | `24` |
+| `BenchEscapeText1KB` | **`8.2 us`** | `252.7 MB/s` | `4.5 KB` | `2` |
 
 ### 验证覆盖（Validation Coverage）
 
@@ -142,17 +138,19 @@ pub fun Demo() {
 - **规范化细节**：`ToXml` 对空元素输出 `<a/>`（包括输入 `<a></a>`）；保留属性顺序与子节点顺序；仅当解析输入带 XML 声明时输出声明（`hasDecl`）；文档级注释/PI 保存为合成文档节点的子节点。根内空白文本保留，根外空白不进入 DOM（reader 会跳过并继续）。行尾归一化为 LF；属性字面空白归一化为空格。
 - **DOM 构建与手工修改**：`XmlDoc.New()` 创建无根空文档，通常通过 `Parse`/`ParseWith` 得到 DOM。Arena 字段公开以便互操作；手工修改链接可能产生环，但 `TextContent`、`ToXml` 等遍历方法带访问预算，遇环返回 `.InvalidSyntax` 而不会死循环。`ToXml` 要求有效根，并始终通过 `XmlWriter` 在文档存储的 `XmlLimits` 下重新校验。
 - **查询辅助分配**：`Attributes` / `ChildNodes` / `ChildElements` / `TextContent` 每次调用会物化 `List` 或 `String`，而 `GetAttribute` / `NodeAt` 不分配；热点路径可直接读 `XmlNode.firstAttr` / `XmlDoc.attributes`。
-- **性能**：`Lin 0.20.2` 下节点密集文档受 GC 分配制约（见上方基线）；实测 64 KiB 样本未达到 1.5 ms 的 `BenchParse64KBXml` 参考目标。代码未使用隐藏缓存、`unsafe` 或校验绕过。
+- **性能**：节点密集文档在构建完整 DOM 树时仍受内存分配约束（见上方 `Lin 0.22.0` 基线）；零分配流式场景建议使用 `XmlSliceReader`。所有 SIMD/指针快路径均通过 `fixed` 钉住内存并附完整 `// SAFETY:` 契约，且不绕过任何 UTF-8 或 XML 1.0 校验。
 
 ### 本地开发检查
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License

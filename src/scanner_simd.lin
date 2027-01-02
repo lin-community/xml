@@ -1,0 +1,287 @@
+//! Cross-platform `core.simd.U8x16` byte scanners and fast `List[U8]` copy helpers.
+
+import core.bits
+import core.mem
+import core.simd
+
+/// Fast-skips 64/16-byte SIMD runs of legal XML 1.0 printable ASCII `[0x20, 0x7F]`.
+@NoGC
+fun SkipPrintableAscii(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` / `>= 64` guarantees valid loads.
+	unsafe {
+		if end - i >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			for end - i >= 64 {
+				let v0 = simd.U8x16.Load(p + i)
+				let v1 = simd.U8x16.Load(p + i + 16)
+				let v2 = simd.U8x16.Load(p + i + 32)
+				let v3 = simd.U8x16.Load(p + i + 48)
+				let anyHi = v0.BitOr(v1).BitOr(v2.BitOr(v3)).BitAnd(vHi).EqMask(vZero)
+				if anyHi != 0xFFFFu32 {
+					break
+				}
+				let minAll = v0.Min(v1).Min(v2.Min(v3))
+				if minAll.Max(vCtrl).EqMask(vCtrl) != 0u32 {
+					break
+				}
+				i += 64
+			}
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let ctrl = v.Max(vCtrl).EqMask(vCtrl)
+				let bad = nonAscii | ctrl
+				if bad != 0u32 {
+					return i + bits.TrailingZeros32(bad) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
+}
+
+/// Fast-scans for `<`, `&`, `\r`, or `]` using `U8x16` SIMD, returning the exact stop byte or `end`.
+@NoGC
+fun SkipPlainText8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vLt = simd.U8x16.Splat(b'<')
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vCr = simd.U8x16.Splat(b'\r')
+			let vRb = simd.U8x16.Splat(b']')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let m = v.EqMask(vLt) | v.EqMask(vAmp) | v.EqMask(vCr) | v.EqMask(vRb)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
+}
+
+/// Fast-scans for `&`, `<`, `>`, or `\r` using `U8x16` SIMD, returning the exact stop byte or `end`.
+@NoGC
+fun SkipTextEscape8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vLt = simd.U8x16.Splat(b'<')
+			let vGt = simd.U8x16.Splat(b'>')
+			let vCr = simd.U8x16.Splat(b'\r')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let m = v.EqMask(vAmp) | v.EqMask(vLt) | v.EqMask(vGt) | v.EqMask(vCr)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
+}
+
+/// Fast-scans legal XML printable ASCII safe in attribute values (no non-ASCII, `<=0x1F`, `&<>"'`).
+@NoGC
+fun SkipAttrPlain8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vLt = simd.U8x16.Splat(b'<')
+			let vGt = simd.U8x16.Splat(b'>')
+			let vQuot = simd.U8x16.Splat(b'"')
+			let vApos = simd.U8x16.Splat(b'\'')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let m = nonAscii | v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vAmp) | v.EqMask(vLt) |
+					v.EqMask(vGt) | v.EqMask(vQuot) | v.EqMask(vApos)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
+}
+
+/// Fast-scans for `q`, `<`, `&`, `\r`, `\n`, or `\t` using `U8x16` SIMD.
+@NoGC
+fun SkipAttrVal8(p: *U8, start: I64, end: I64, q: U8) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vQ = simd.U8x16.Splat(q)
+			let vLt = simd.U8x16.Splat(b'<')
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vCr = simd.U8x16.Splat(b'\r')
+			let vLf = simd.U8x16.Splat(b'\n')
+			let vTab = simd.U8x16.Splat(b'\t')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let m = v.EqMask(vQ) | v.EqMask(vLt) | v.EqMask(vAmp) | v.EqMask(vCr) | v.EqMask(vLf) | v.EqMask(vTab)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
+}
+
+/// Fast-scans for `target` byte using `U8x16` SIMD, returning exact stop byte or `end`.
+@NoGC
+fun FindByteSimd(p: *U8, start: I64, end: I64, target: U8) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vt = simd.U8x16.Splat(target)
+			for end - i >= 16 {
+				let m = simd.U8x16.Load(p + i).EqMask(vt)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+		for i < end {
+			if *(p + i) == target {
+				return i
+			}
+			i += 1
+		}
+	}
+	end
+}
+
+/// Fast-scans for `'-'` using `U8x16` SIMD.
+@NoGC
+fun SkipNotDash8(p: *U8, start: I64, end: I64) -> I64 {
+	FindByteSimd(p, start, end, b'-')
+}
+
+/// Fast-scans for `']'` using `U8x16` SIMD.
+@NoGC
+fun SkipNotRBracket8(p: *U8, start: I64, end: I64) -> I64 {
+	FindByteSimd(p, start, end, b']')
+}
+
+/// Fast-scans legal XML printable ASCII safe in text (no non-ASCII, `<=0x1F`, `&<>`).
+@NoGC
+fun SkipTextSafePrintable8(p: *U8, start: I64, end: I64) -> I64 {
+	var i = start
+	// SAFETY: caller pins buffer covering `[start, end)`; `end - i >= 16` guarantees valid 16-byte SIMD load.
+	unsafe {
+		if end - i >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vAmp = simd.U8x16.Splat(b'&')
+			let vLt = simd.U8x16.Splat(b'<')
+			let vGt = simd.U8x16.Splat(b'>')
+			for end - i >= 16 {
+				let v = simd.U8x16.Load(p + i)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let m = nonAscii | v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vAmp) | v.EqMask(vLt) | v.EqMask(vGt)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m) as I64
+				}
+				i += 16
+			}
+		}
+	}
+	i
+}
+
+/// Fast-appends raw bytes from `src[start..end]` to `dst`.
+fun AppendRawBytes(dst: List[U8], src: Slice[U8], start: I64, end: I64) {
+	let n = end - start
+	if n <= 0 {
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, src) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; `[start, end)` is within `src`.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			let sp = src.AsPtr() + start
+			if n <= 16 {
+				var i = 0
+				for i < n {
+					*(dp + i) = *(sp + i)
+					i += 1
+				}
+			} else {
+				mem.Copy(dp, sp, n)
+			}
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+/// Fast-appends raw string bytes to `dst`.
+fun AppendRawStr(dst: List[U8], s: String) {
+	let n = s.Len()
+	if n == 0 {
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; both buffers pinned.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			let sp = s.AsPtr()
+			if n <= 16 {
+				var i = 0
+				for i < n {
+					*(dp + i) = *(sp + i)
+					i += 1
+				}
+			} else {
+				mem.Copy(dp, sp, n)
+			}
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+/// Appends the UTF-8 encoding of a legal XML scalar value to a `List[U8]`.
+fun AppendCodepointToList(dst: List[U8], cp: U32) {
+	if cp <= 0x7F as U32 {
+		dst.Push(cp as U8)
+	} else if cp <= 0x7FF as U32 {
+		dst.Push(((0xC0 as U32) | (cp >> 6)) as U8)
+		dst.Push(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	} else if cp <= 0xFFFF as U32 {
+		dst.Push(((0xE0 as U32) | (cp >> 12)) as U8)
+		dst.Push(((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8)
+		dst.Push(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	} else {
+		dst.Push(((0xF0 as U32) | (cp >> 18)) as U8)
+		dst.Push(((0x80 as U32) | ((cp >> 12) & (0x3F as U32))) as U8)
+		dst.Push(((0x80 as U32) | ((cp >> 6) & (0x3F as U32))) as U8)
+		dst.Push(((0x80 as U32) | (cp & (0x3F as U32))) as U8)
+	}
+}

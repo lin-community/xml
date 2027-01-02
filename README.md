@@ -17,11 +17,11 @@ Pure-Lin, zero-dependency XML 1.0 toolkit: a pull event stream (`XmlReader`), fl
 
 ### Installation
 
-Requires **Lin `>=0.22.0-rc.1`**.
+Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-"lin-community/xml" = "0.1.5"
+"lin-community/xml" = "0.1.7"
 ```
 
 ```bash
@@ -96,37 +96,33 @@ pub fun Demo() {
 - `errors.lin`: `XmlErrorKind { InvalidSyntax, UnexpectedEof, MismatchedTag, DuplicateAttribute, InvalidAttribute, InvalidName, InvalidCharacter, InvalidUtf8, UnsupportedEntity, UnsupportedEncoding, LimitExceeded, InvalidLimits }`; `XmlError` (`New`, typed constructors, `Kind`, `ToString` with `"xml: "` prefix).
 - `limits.lin`: `DEFAULT_MAX_DEPTH = 128`, `DEFAULT_MAX_ATTRIBUTES = 256`, `DEFAULT_MAX_BYTES = 33554432`; `XmlLimits` (`Default`, `New(maxDepth, maxAttributes, maxBytes)`, `IsValid`).
 - `types.lin`: `XmlAttribute { name, value }`; `Attr(name, value)`.
-- `scanner.lin`: `IsXmlChar`, `IsNameStart`, `IsNameChar`, `IsXmlSpace`, `ValidateXmlBytes`, `ValidateXmlValue`, `ScanName`, `ValidateName`, `LabelName`, `MatchesLiteral`, `AsciiLowerByte`, `AsciiEqualIgnoreCase`, `IsEncName`, `AppendCodepoint`.
+- `scanner.lin` / `scanner_simd.lin` / `scanner_utf8.lin`: `IsXmlChar`, `IsNameStart`, `IsNameChar`, `IsXmlSpace`, `ValidateXmlBytes`, `ValidateXmlValue`, `ScanName`, `ValidateName`, `LabelName`, `MatchesLiteral`, `AsciiLowerByte`, `AsciiEqualIgnoreCase`, `IsEncName`, `AppendCodepoint`.
 - `entities.lin`: `NormalizeNewlines`; internal `DecodeEntityRef` / `PutCodepointToBuffer`.
 - `reader.lin` / `reader_tags.lin`: `XmlEvent` variants (`XmlDecl`, `StartElement`, `EndElement`, `Text`, `Cdata`, `Comment`, `ProcessingInstruction`, `Eof`); `XmlDeclInfo`; `XmlReader` (`New`, `NewWith`, `Limits`, `Depth`, `Position`, `Declaration`, `Next`); `ReadEvents`, `ReadEventsWith`.
-- `slice_reader.lin`: zero-alloc streaming `Slice[U8]` tokenizer: `XmlSliceTokenKind`, `XmlSliceToken`, `XmlSliceReader` (`New`, `NewWith`, `Limits`, `Depth`, `Position`, `Next`) (added in `0.1.5`).
-- `arena.lin`: `NO_NODE`, `NO_ATTR`, `DOC_NODE`; `XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`; `XmlNode`, `XmlAttrEntry`, `XmlDoc` (`New`, `NewWith`, `Parse`, `ParseWith`, `ParseSlice`, `ParseSliceWith`, `RootIndex`, `NodeCount`, `NodeAt`, `AttributeCount`, `Attributes`, `GetAttribute`, `GetAttributeOr`, `ChildNodes`, `ChildElements`, `TextContent`, `FindChild`, `FindChildren`, `ToXml`, `ToXmlInto`).
-- `writer.lin`: `EscapeText`, `EscapeTextInto`, `EscapeAttributeValue`, `EscapeAttributeValueInto`; `XmlWriter` (`New`, `NewWith`, `WriteXmlDecl`, `WriteDeclaration`, `StartElement`, `StartElementNoAttrs`, `EmptyElement`, `EmptyElementNoAttrs`, `EndElement`, `EndElementNamed`, `WriteText`, `WriteCdata`, `WriteComment`, `WriteProcessingInstruction`, `WriteInto`, `Finish`).
+- `slice_reader.lin` / `slice_reader_markup.lin`: zero-alloc streaming `Slice[U8]` tokenizer: `XmlSliceTokenKind`, `XmlSliceToken`, `XmlSliceReader` (`New`, `NewWith`, `Limits`, `Depth`, `Position`, `Next`) (added in `0.1.5`).
+- `arena.lin` / `arena_query.lin`: `NO_NODE`, `NO_ATTR`, `DOC_NODE`; `XmlNodeKind { Document, Element, Text, Cdata, Comment, ProcessingInstruction }`; `XmlNode`, `XmlAttrEntry`, `XmlDoc` (`New`, `NewWith`, `Parse`, `ParseWith`, `ParseSlice`, `ParseSliceWith`, `RootIndex`, `NodeCount`, `NodeAt`, `AttributeCount`, `Attributes`, `GetAttribute`, `GetAttributeOr`, `ChildNodes`, `ChildElements`, `TextContent`, `FindChild`, `FindChildren`, `ToXml`, `ToXmlInto`).
+- `writer.lin` / `writer_escape_text.lin` / `writer_escape_attr.lin`: `EscapeText`, `EscapeTextInto`, `EscapeAttributeValue`, `EscapeAttributeValueInto`; `XmlWriter` (`New`, `NewWith`, `WriteXmlDecl`, `WriteDeclaration`, `StartElement`, `StartElementNoAttrs`, `EmptyElement`, `EmptyElementNoAttrs`, `EndElement`, `EndElementNamed`, `WriteText`, `WriteCdata`, `WriteComment`, `WriteProcessingInstruction`, `WriteInto`, `Finish`).
 - `stream.lin`: `XmlStreamReader[R]` (`New`, `NextEvent`) and `XmlStreamWriter[W]` (`New`, `StartElement`, `Text`, `EndElement`, `Finish`) for `std.io` streaming (added in `0.1.2`).
 - `xml.lin`: top-level `Parse`, `ParseWith`, `ParseSlice`, `ParseSliceWith`, `ToXml`, `ToXmlInto`.
 
-### Performance Benchmarks (`0.1.5`)
+### Performance Benchmarks (`0.1.7`)
 
-Measured on Apple M6 (`aarch64-macos`), `Lin 0.22.0-rc.1 --opt speed` vs `0.1.4` baseline, Python 3.15 `xml.etree.ElementTree` (C Expat), and Go `1.27.5` `encoding/xml`:
+Measured on `aarch64-macos` with `lin bench --opt speed --time 100ms --samples 3 .` (`Lin 0.22.0`):
 
-- **Key `0.1.5` improvements**:
-  - Cross-platform `core.simd.U8x16` vectorized scanning (NEON / SSE2 / WASM SIMD128) for 64-byte unrolled UTF-8/XML1.0 character validation, `<`/`&`/`\r`/`]` text scanning, attribute scanning, comments (`--`), CDATA (`]]>`), and escaping.
-  - Zero-copy `String` slicing in `XmlReader` (eliminates per-node/per-attr `String.FromBytes` & linear name interning), direct `mem.Equal` end-tag matching, reusable entity decode buffer, fused single-pass validate-and-escape `List[U8]` writer.
-  - Additive zero-alloc APIs (`0 breaking`): `XmlSliceReader`, `ParseSlice`, `ParseSliceWith`, `EscapeTextInto`, `EscapeAttributeValueInto`, `XmlDoc.ToXmlInto`, `ToXmlInto`, `XmlWriter.WriteInto`.
+- **Architecture highlights**:
+  - Cross-platform `core.simd.U8x16` vectorized scanning (NEON / SSE2 / WASM SIMD128) for 64-byte unrolled UTF-8/XML 1.0 character validation, `<`/`&`/`\r`/`]` text scanning, attribute scanning, comments (`--`), CDATA (`]]>`), and escaping.
+  - Zero-copy `String` slicing in `XmlReader`, direct `mem.Equal` end-tag matching, reusable entity decode buffer, fused single-pass validate-and-escape `List[U8]` writer.
+  - Zero-alloc APIs: `XmlSliceReader`, `ParseSlice`, `ParseSliceWith`, `EscapeTextInto`, `EscapeAttributeValueInto`, `XmlDoc.ToXmlInto`, `ToXmlInto`, `XmlWriter.WriteInto`.
 
-| Benchmark | `xml 0.1.4` | `xml 0.1.5` | Speedup | Notes |
-| --- | ---: | ---: | ---: | --- |
-| `BenchParseTextHeavy64KBXml` | `107.2 us` (`568.8 MB/s`) | **`21.0 us`** (`2.83 GB/s`) | **5.10×** | 12 allocs |
-| `BenchParseDense64KBXml` | `4.8 ms` (`16.9 MB/s`, `5994 allocs`) | **`1.6 ms`** (`50.9 MB/s`, `1460 allocs`) | **3.00×** | 4.11× fewer allocs |
-| `BenchParse64KBXml` | `703.4 us` (`85.4 MB/s`, `1033 allocs`) | **`264.6 us`** (`227.0 MB/s`, `124 allocs`) | **2.66×** | 8.33× fewer allocs |
-| `BenchParseSmallXml` | `11.7 us` (`10.8 MB/s`) | **`5.6 us`** (`22.5 MB/s`) | **2.09×** | — |
-| `BenchWrite64KBXml` | `3.1 ms` (`26.6 MB/s`) | **`1.5 ms`** (`53.0 MB/s`) | **2.07×** | 9 allocs |
-| `BenchReader64KBXml` | `3.1 ms` (`25.9 MB/s`) | **`1.6 ms`** (`50.5 MB/s`) | **1.94×** | — |
-| `BenchEscapeText1KB` | `14.9 us` (`138.5 MB/s`) | **`8.1 us`** (`255.8 MB/s`) | **1.84×** | — |
-| 1 MiB XML (`Parse` full DOM) | `27.99 ms` (`35.7 MB/s`) | **`10.75 ms`** (`93.1 MB/s`) | **2.60×** | **1.14× faster than Python C Expat** (`12.25 ms`, `81.7 MB/s`) & **1.15× faster than Go `encoding/xml`** (`12.34 ms`) |
-| 1 MiB XML (`XmlReader`) | `33.29 ms` (`30.0 MB/s`) | **`10.30 ms`** (`97.1 MB/s`) | **3.23×** | **1.20× faster than Go `encoding/xml`** |
-| 1 MiB XML (`XmlSliceReader` zero-alloc) | — | **`9.17 ms`** (`109.1 MB/s`) | — | **1.35× faster than Go `encoding/xml` & C Expat** |
-| 1 MiB XML (`ToXmlInto`, 0-byte diff) | `18.81 ms` (`53.2 MB/s`) | **`10.64 ms`** (`94.0 MB/s`) | **1.77×** | **2.44× faster than Python `ET.tostring`** (`25.97 ms`, `36.2 MB/s`) |
+| Benchmark | Median (`0.1.7`) | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchParseTextHeavy64KBXml` | **`21.5 us`** | `2.76 GB/s` | `164.2 KB` | `12` |
+| `BenchParse64KBXml` | **`269.0 us`** | `223.4 MB/s` | `163.6 KB` | `124` |
+| `BenchParseDense64KBXml` | **`1.6 ms`** | `49.6 MB/s` | `677.9 KB` | `1460` |
+| `BenchReader64KBXml` | **`1.6 ms`** | `50.3 MB/s` | `213.4 KB` | `4304` |
+| `BenchWrite64KBXml` | **`1.6 ms`** | `52.3 MB/s` | `188.1 KB` | `9` |
+| `BenchParseSmallXml` | **`5.6 us`** | `22.7 MB/s` | `1.8 KB` | `24` |
+| `BenchEscapeText1KB` | **`8.2 us`** | `252.7 MB/s` | `4.5 KB` | `2` |
 
 ### Validation Coverage
 
@@ -145,17 +141,19 @@ Measured on Apple M6 (`aarch64-macos`), `Lin 0.22.0-rc.1 --opt speed` vs `0.1.4`
 - **Canonicalization details**: `ToXml` emits `<a/>` for empty elements (including parsed `<a></a>`), preserves attribute and child order, emits the XML declaration only when parsed input had one (`hasDecl`), and preserves document-level comments/PIs as children of the synthetic document node. Whitespace text inside the root is preserved; whitespace outside the root is not stored in the DOM (still exposed as skipped input by the reader). Line endings normalize to LF; literal attribute whitespace normalizes to spaces.
 - **DOM construction/mutation**: `XmlDoc.New()` creates an empty document (no root); parsed DOM is normally built via `Parse`/`ParseWith`. Arena fields are public for interoperability; manually creating cycles is possible, but traversal/serialization methods guard with visit budgets and return `.InvalidSyntax` rather than looping forever. `ToXml` requires a valid root and re-validates through `XmlWriter` under the document's stored `XmlLimits`.
 - **`TextContent` and query helpers materialize `List` results** on each call; `XmlDoc.Attributes`/`ChildNodes`/`ChildElements` allocate result lists, while `GetAttribute`/`NodeAt` do not. Hot-path attributes are read directly through `XmlNode.firstAttr` / `XmlDoc.attributes` if needed.
-- **Performance**: node-dense documents are allocation-bound in `Lin 0.20.2` (see baselines above); the 1.5 ms `BenchParse64KBXml` reference target was not achieved for the measured 64 KiB samples. No hidden caches, unsafe code, or validation bypasses are used.
+- **Performance**: node-dense documents remain allocation-bound when constructing full DOM trees (see `Lin 0.22.0` baselines above); for zero-allocation streaming, prefer `XmlSliceReader`. All SIMD/pointer fast paths use `fixed` pinning with explicit `// SAFETY:` contracts and never bypass UTF-8 or XML 1.0 validation.
 
 ### Development
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License

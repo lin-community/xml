@@ -1,0 +1,376 @@
+//! Query and serialization methods for flat-arena `XmlDoc`.
+
+def XmlDoc {
+	/// Returns the root element node index, or `NO_NODE` for an empty document.
+	pub fun RootIndex(self) -> I32 {
+		self.root
+	}
+
+	/// Returns the total number of arena nodes (including the synthetic document node at index `0`).
+	pub fun NodeCount(self) -> I64 {
+		self.nodes.Len()
+	}
+
+	/// Returns a copy of node `idx`, or `.None` when the index is out of range.
+	pub fun NodeAt(self, idx: I32) -> ?XmlNode {
+		if idx < 0 {
+			return .None
+		}
+		self.nodes.Get(idx as I64)
+	}
+
+	/// Returns the number of attributes recorded on `nodeIdx`.
+	pub fun AttributeCount(self, nodeIdx: I32) -> I64 {
+		if nodeIdx < 0 {
+			return 0
+		}
+		match self.nodes.Get(nodeIdx as I64) {
+			.Some(n) => n.attrCount as I64
+			.None => 0
+		}
+	}
+
+	/// Materializes the attributes of `nodeIdx` in document order.
+	pub fun Attributes(self, nodeIdx: I32) -> List[XmlAttribute] {
+		let out: List[XmlAttribute] = []
+		if nodeIdx < 0 {
+			return out
+		}
+		let node = match self.nodes.Get(nodeIdx as I64) {
+			.Some(v) => v
+			.None => return out
+		}
+		var a = node.firstAttr
+		var guard: I64 = 0
+		let limit = self.attributes.Len() + 1
+		for a != NO_ATTR && guard < limit {
+			match self.attributes.Get(a as I64) {
+				.Some(e) => {
+					out.Push(XmlAttribute{ name: e.name; value: e.value })
+					a = e.next
+				}
+				.None => {
+					a = NO_ATTR
+				}
+			}
+			guard += 1
+		}
+		out
+	}
+
+	/// Returns the value of attribute `name` on `nodeIdx`, or `.None` when absent.
+	pub fun GetAttribute(self, nodeIdx: I32, name: String) -> ?String {
+		if nodeIdx < 0 {
+			return .None
+		}
+		let node = match self.nodes.Get(nodeIdx as I64) {
+			.Some(v) => v
+			.None => return .None
+		}
+		var a = node.firstAttr
+		var guard: I64 = 0
+		let limit = self.attributes.Len() + 1
+		for a != NO_ATTR && guard < limit {
+			match self.attributes.Get(a as I64) {
+				.Some(e) => {
+					if e.name == name {
+						return .Some(e.value)
+					}
+					a = e.next
+				}
+				.None => {
+					a = NO_ATTR
+				}
+			}
+			guard += 1
+		}
+		.None
+	}
+
+	/// Returns the value of attribute `name` on `nodeIdx`, or `fallback` when absent.
+	pub fun GetAttributeOr(self, nodeIdx: I32, name: String, fallback: String) -> String {
+		match self.GetAttribute(nodeIdx, name) {
+			.Some(v) => v
+			.None => fallback
+		}
+	}
+
+	/// Materializes direct child node indices of `parentIdx` in document order.
+	pub fun ChildNodes(self, parentIdx: I32) -> List[I32] {
+		let out: List[I32] = []
+		if parentIdx < 0 {
+			return out
+		}
+		let node = match self.nodes.Get(parentIdx as I64) {
+			.Some(v) => v
+			.None => return out
+		}
+		var c = node.firstChild
+		var guard: I64 = 0
+		let limit = self.nodes.Len() + 1
+		for c != NO_NODE && guard < limit {
+			out.Push(c)
+			match self.nodes.Get(c as I64) {
+				.Some(n) => {
+					c = n.nextSibling
+				}
+				.None => {
+					c = NO_NODE
+				}
+			}
+			guard += 1
+		}
+		out
+	}
+
+	/// Materializes direct child element node indices of `parentIdx`.
+	pub fun ChildElements(self, parentIdx: I32) -> List[I32] {
+		let out: List[I32] = []
+		let children = self.ChildNodes(parentIdx)
+		var i: I64 = 0
+		for i < children.Len() {
+			let idx = children[i]
+			match self.nodes.Get(idx as I64) {
+				.Some(n) => {
+					match n.kind {
+						.Element => {
+							out.Push(idx)
+						}
+						_ => {}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Concatenates all descendant text and CDATA content of `nodeIdx` in document order.
+	pub fun TextContent(self, nodeIdx: I32) -> String {
+		let sb = StringBuilder.New()
+		let stack: List[I32] = [nodeIdx]
+		let maxVisits = self.nodes.Len() * 2 + 16
+		var visits: I64 = 0
+		for stack.Len() > 0 && visits < maxVisits {
+			match stack.Pop() {
+				.Some(cur) => {
+					match self.nodes.Get(cur as I64) {
+						.Some(node) => {
+							match node.kind {
+								.Text => {
+									sb.Append(node.value)
+								}
+								.Cdata => {
+									sb.Append(node.value)
+								}
+								.Element => {
+									let children = self.ChildNodes(cur)
+									var k = children.Len() - 1
+									for k >= 0 {
+										stack.Push(children[k])
+										k -= 1
+									}
+								}
+								.Document => {
+									let children = self.ChildNodes(cur)
+									var k = children.Len() - 1
+									for k >= 0 {
+										stack.Push(children[k])
+										k -= 1
+									}
+								}
+								_ => {}
+							}
+						}
+						.None => {}
+					}
+				}
+				.None => {}
+			}
+			visits += 1
+		}
+		sb.Build()
+	}
+
+	/// Finds the first direct child element named `name`, or `.None`.
+	pub fun FindChild(self, parentIdx: I32, name: String) -> ?I32 {
+		let children = self.ChildNodes(parentIdx)
+		var i: I64 = 0
+		for i < children.Len() {
+			let idx = children[i]
+			match self.nodes.Get(idx as I64) {
+				.Some(n) => {
+					match n.kind {
+						.Element => {
+							if n.name == name {
+								return .Some(idx)
+							}
+						}
+						_ => {}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Finds all direct child elements named `name`.
+	pub fun FindChildren(self, parentIdx: I32, name: String) -> List[I32] {
+		let out: List[I32] = []
+		let children = self.ChildNodes(parentIdx)
+		var i: I64 = 0
+		for i < children.Len() {
+			let idx = children[i]
+			match self.nodes.Get(idx as I64) {
+				.Some(n) => {
+					match n.kind {
+						.Element => {
+							if n.name == name {
+								out.Push(idx)
+							}
+						}
+						_ => {}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Serializes this document (including declaration/comments/PIs) back to strict XML.
+	pub fun ToXml(self) -> String ! XmlError {
+		let estCap = self.nodes.Len() * 28 + 64
+		let dst = List[U8].WithCapacity(estCap)
+		_ = try self.ToXmlInto(dst)
+		.Ok(String.FromBytes(dst.AsSlice()))
+	}
+
+	/// Serializes this document directly into caller-supplied byte buffer `dst`, returning bytes appended.
+	pub fun ToXmlInto(self, dst: List[U8]) -> I64 ! XmlError {
+		var w = XmlWriter.NewInto(dst, self.limits)
+		if self.hasDecl {
+			match w.WriteDeclaration(self.version, self.encoding, self.standalone) {
+				.Ok(_) => {}
+				.Err(e) => {
+					w.RollbackToStart()
+					return .Err(e)
+				}
+			}
+		}
+		let counter: List[I64] = [0 as I64]
+		let attrBuf: List[XmlAttribute] = List[XmlAttribute].WithCapacity(8)
+		var maxVisits = self.nodes.Len() * 2 + 16
+		if maxVisits < 64 {
+			maxVisits = 64
+		}
+		match SerializeNode(var w, self, DOC_NODE, counter, maxVisits, attrBuf) {
+			.Ok(_) => {}
+			.Err(e) => {
+				w.RollbackToStart()
+				return .Err(e)
+			}
+		}
+		match w.VerifyFinished() {
+			.Ok(written) => .Ok(written)
+			.Err(e) => {
+				w.RollbackToStart()
+				.Err(e)
+			}
+		}
+	}
+}
+
+fun SerializeChildren(
+	var w: XmlWriter,
+	doc: XmlDoc,
+	first: I32,
+	counter: List[I64],
+	maxVisits: I64,
+	attrBuf: List[XmlAttribute],
+) -> Unit ! XmlError {
+	var c = first
+	var guard: I64 = 0
+	let limit = doc.nodes.Len() + 1
+	for c != NO_NODE && guard < limit {
+		match SerializeNode(var w, doc, c, counter, maxVisits, attrBuf) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let child = match doc.nodes.Get(c as I64) {
+			.Some(v) => v
+			.None => return .Err(XmlError.InvalidSyntax("DOM sibling index out of range"))
+		}
+		c = child.nextSibling
+		guard += 1
+	}
+	if c != NO_NODE {
+		return .Err(XmlError.InvalidSyntax("DOM sibling chain contains a cycle"))
+	}
+	.Ok(.())
+}
+
+fun SerializeNode(
+	var w: XmlWriter,
+	doc: XmlDoc,
+	idx: I32,
+	counter: List[I64],
+	maxVisits: I64,
+	attrBuf: List[XmlAttribute],
+) -> Unit ! XmlError {
+	if counter[0] >= maxVisits {
+		return .Err(XmlError.InvalidSyntax("DOM contains a cycle or exceeds traversal budget"))
+	}
+	counter.Set(0, counter[0] + 1)
+	let node = match doc.nodes.Get(idx as I64) {
+		.Some(v) => v
+		.None => return .Err(XmlError.InvalidSyntax("DOM node index out of range"))
+	}
+	match node.kind {
+		.Document => {
+			SerializeChildren(var w, doc, node.firstChild, counter, maxVisits, attrBuf)
+		}
+		.Element => {
+			attrBuf.Clear()
+			var a = node.firstAttr
+			var aguard: I64 = 0
+			let alimit = doc.attributes.Len() + 1
+			for a != NO_ATTR && aguard < alimit {
+				match doc.attributes.Get(a as I64) {
+					.Some(e) => {
+						attrBuf.Push(XmlAttribute{ name: e.name; value: e.value })
+						a = e.next
+					}
+					.None => {
+						a = NO_ATTR
+					}
+				}
+				aguard += 1
+			}
+			if a != NO_ATTR {
+				return .Err(XmlError.InvalidSyntax("DOM attribute chain contains a cycle"))
+			}
+			let attrSlice = attrBuf.AsSlice()
+			if node.firstChild == NO_NODE {
+				return w.EmptyElementSlice(node.name, attrSlice)
+			}
+			match w.StartElementSlice(node.name, attrSlice) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			match SerializeChildren(var w, doc, node.firstChild, counter, maxVisits, attrBuf) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			w.EndElementNamed(node.name)
+		}
+		.Text => w.WriteText(node.value)
+		.Cdata => w.WriteCdata(node.value)
+		.Comment => w.WriteComment(node.value)
+		.ProcessingInstruction => w.WriteProcessingInstruction(node.name, node.value)
+	}
+}
